@@ -1,4 +1,4 @@
-const CACHE_NAME = 'trx-flow-static-v2'
+const CACHE_NAME = 'trx-flow-static-v3'
 const APP_BASE = new URL('.', self.registration.scope).pathname
 const appPath = (path) => `${APP_BASE}${path}`
 const APP_INDEX = appPath('index.html')
