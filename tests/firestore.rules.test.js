@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, beforeEach, test } from 'node:test'
 import { readFile } from 'node:fs/promises'
-import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore'
+import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs, serverTimestamp, writeBatch } from 'firebase/firestore'
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
 
 const projectId = 'trx-flow-rules-test'
@@ -201,4 +201,33 @@ test('conversation queries return only conversations the user participates in', 
   const conversations = await assertSucceeds(getDocs(adminConversations))
   assert.equal(conversations.size, 1)
   assert.equal(conversations.docs[0].id, 'employee-conversation')
+})
+
+test('conversation participants can send messages and update the latest message', async () => {
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const database = context.firestore()
+    await setDoc(doc(database, 'conversations/send-test'), {
+      participants: ['admin-1', 'employee-1'],
+      participantNames: { 'admin-1': 'Admin User', 'employee-1': 'Employee User' },
+      lastMessage: 'Hello',
+      createdBy: 'admin-1',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  })
+
+  const database = environment.authenticatedContext('employee-1').firestore()
+  const batch = writeBatch(database)
+  batch.set(doc(database, 'conversations/send-test/messages/message-1'), {
+    senderId: 'employee-1',
+    text: 'Test reply',
+    createdAt: serverTimestamp(),
+  })
+  batch.update(doc(database, 'conversations/send-test'), {
+    lastMessage: 'Test reply',
+    updatedAt: serverTimestamp(),
+  })
+  await assertSucceeds(batch.commit())
+
+  await assertSucceeds(getDoc(doc(database, 'conversations/send-test/messages/message-1')))
 })
