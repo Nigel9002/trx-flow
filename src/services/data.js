@@ -6,6 +6,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -27,7 +28,7 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
     else if (name === 'paymentRecords') constraints = [where('createdBy', '==', uid)]
     else if (name === 'tasks') constraints = [where('assignedTo', '==', uid)]
     else if (name === 'users') constraints = [where(documentId(), '==', uid)]
-    else if (name === 'conversations') constraints = [where('participants', 'array-contains', uid)]
+    else if (name === 'conversations') constraints = [where('participants', 'array-contains', uid), orderBy('updatedAt', 'desc')]
     else if (name === 'amendments') constraints = [where('createdBy', '==', uid)]
     else if (name === 'reports' || name === 'exportHistory' || name === 'settings') {
       onData([])
@@ -44,7 +45,7 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
   }
 
   const adminQuery = name === 'conversations'
-    ? query(collectionRef, where('participants', 'array-contains', uid))
+    ? query(collectionRef, where('participants', 'array-contains', uid), orderBy('updatedAt', 'desc'))
     : collectionRef
 
   return onSnapshot(adminQuery, (snapshot) => {
@@ -201,7 +202,7 @@ export async function sendConversationMessage(conversationId, text, actor) {
 
 export function subscribeToMessages(conversationId, onData, onError) {
   return onSnapshot(
-    query(collection(db, 'conversations', conversationId, 'messages')),
+    query(collection(db, 'conversations', conversationId, 'messages'), orderBy('createdAt', 'asc')),
     (snapshot) => onData(snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() }))),
     onError,
   )

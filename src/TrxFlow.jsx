@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { onAuthStateChanged, sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from 'firebase/auth'
 import { doc, getDoc } from 'firebase/firestore'
 import { auth, db, firebaseEnabled } from './firebase'
@@ -574,13 +574,24 @@ function EditAccountModal({ account, employees, onClose, onSubmit, loading }) {
 function Messages({ conversations, users, session, onStart }) {
   const [selectedId, setSelectedId] = useState('')
   const [messages, setMessages] = useState([])
+  const chatBodyRef = useRef(null)
   const [draft, setDraft] = useState('')
   const [error, setError] = useState('')
-  const selected = conversations.find((item) => item.id === selectedId) || conversations[0]
+  const timestampMillis = (value) => {
+    if (value?.toMillis) return value.toMillis()
+    if (value?.toDate) return value.toDate().getTime()
+    if (value instanceof Date) return value.getTime()
+    return value ? new Date(value).getTime() : 0
+  }
+  const orderedConversations = [...conversations].sort((a, b) => timestampMillis(b.updatedAt) - timestampMillis(a.updatedAt))
+  const selected = orderedConversations.find((item) => item.id === selectedId) || orderedConversations[0]
   useEffect(() => {
     if (!selected?.id) return undefined
     return subscribeToMessages(selected.id, setMessages, (reason) => setError(reason.message))
   }, [selected?.id])
+  useEffect(() => {
+    if (chatBodyRef.current) chatBodyRef.current.scrollTop = chatBodyRef.current.scrollHeight
+  }, [messages, selected?.id])
   const send = async (event) => {
     event.preventDefault()
     if (!draft.trim() || !selected?.id) return
@@ -594,7 +605,7 @@ function Messages({ conversations, users, session, onStart }) {
   }
   const names = selected?.participantNames || {}
   const otherName = selected ? Object.entries(names).find(([uid]) => uid !== session.uid)?.[1] || 'Conversation' : 'Select a conversation'
-  return <section className="messages-layout"><aside><div className="conversation-search"><Search size={16}/><input placeholder="Conversations"/></div>{conversations.map((conversation) => { const other = Object.entries(conversation.participantNames || {}).find(([uid]) => uid !== session.uid)?.[1] || 'Conversation'; return <button className={`conversation ${selected?.id === conversation.id ? 'selected' : ''}`} key={conversation.id} onClick={() => setSelectedId(conversation.id)}><div className="employee-avatar">{other.split(' ').map((part) => part[0]).join('').slice(0, 2)}</div><div><strong>{other}</strong><span>{conversation.lastMessage || 'No messages yet'}</span></div></button> })}</aside><div className="chat"><header><strong>{otherName}</strong><span>Internal conversation</span></header><div className="chat-body">{error && <p className="app-error">{error}</p>}{messages.map((message) => <div key={message.id} className={`bubble ${message.senderId === session.uid ? 'mine' : 'theirs'}`}><small>{message.senderId === session.uid ? session.name : otherName} · {dateLabel(message.createdAt)}</small><br/>{message.text}</div>)}{messages.length === 0 && <p className="empty-state">Choose a conversation to view messages.</p>}</div><form className="chat-footer" onSubmit={send}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={selected ? 'Write a message…' : 'Select a conversation'} disabled={!selected}/><button disabled={!selected || !draft.trim()} aria-label="Send message"><Send size={17}/></button></form></div>{session.role === 'admin' && <NewConversation users={users} onStart={onStart}/>}</section>
+  return <section className="messages-layout"><aside><div className="conversation-search"><Search size={16}/><input placeholder="Conversations"/></div>{orderedConversations.map((conversation) => { const other = Object.entries(conversation.participantNames || {}).find(([uid]) => uid !== session.uid)?.[1] || 'Conversation'; return <button className={`conversation ${selected?.id === conversation.id ? 'selected' : ''}`} key={conversation.id} onClick={() => setSelectedId(conversation.id)}><div className="employee-avatar">{other.split(' ').map((part) => part[0]).join('').slice(0, 2)}</div><div><strong>{other}</strong><span>{conversation.lastMessage || 'No messages yet'}</span></div></button> })}</aside><div className="chat"><header><strong>{otherName}</strong><span>Internal conversation</span></header><div className="chat-body" ref={chatBodyRef}>{error && <p className="app-error">{error}</p>}{messages.map((message) => <div key={message.id} className={`bubble ${message.senderId === session.uid ? 'mine' : 'theirs'}`}><small>{message.senderId === session.uid ? session.name : otherName} · {dateLabel(message.createdAt)}</small><br/>{message.text}</div>)}{messages.length === 0 && <p className="empty-state">Choose a conversation to view messages.</p>}</div><form className="chat-footer" onSubmit={send}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={selected ? 'Write a message…' : 'Select a conversation'} disabled={!selected}/><button disabled={!selected || !draft.trim()} aria-label="Send message"><Send size={17}/></button></form></div>{session.role === 'admin' && <NewConversation users={users} onStart={onStart}/>}</section>
 }
 
 function NewConversation({ users, onStart }) {
