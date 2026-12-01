@@ -1,8 +1,9 @@
 const { initializeApp } = require('firebase-admin/app')
 const { getAuth } = require('firebase-admin/auth')
-const { FieldValue, getFirestore } = require('firebase-admin/firestore')
+const { FieldPath, FieldValue, getFirestore } = require('firebase-admin/firestore')
 const { getStorage } = require('firebase-admin/storage')
 const { GoogleAuth } = require('google-auth-library')
+const logger = require('firebase-functions/logger')
 const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require('firebase-functions/v2/firestore')
 const { HttpsError, onCall } = require('firebase-functions/v2/https')
 const { onSchedule } = require('firebase-functions/v2/scheduler')
@@ -95,14 +96,32 @@ exports.createEmployee = onCall(async (request) => {
     return { uid: user.uid, email }
   } catch (error) {
     if (user) {
-      await db.doc(`users/${user.uid}`).delete()
-      await getAuth().deleteUser(user.uid)
+      try {
+        await db.doc(`users/${user.uid}`).delete()
+      } catch (cleanupError) {
+        logger.error('Failed to clean up employee profile after creation failed.', {
+          code: cleanupError.code || 'unknown',
+          message: cleanupError.message || String(cleanupError),
+        })
+      }
+      try {
+        await getAuth().deleteUser(user.uid)
+      } catch (cleanupError) {
+        logger.error('Failed to clean up employee Auth account after creation failed.', {
+          code: cleanupError.code || 'unknown',
+          message: cleanupError.message || String(cleanupError),
+        })
+      }
     }
     if (error.code === 'auth/email-already-exists') {
       throw new HttpsError('already-exists', 'An account already uses this email.')
     }
     if (error instanceof HttpsError) throw error
-    throw new HttpsError('internal', 'Could not create the employee account.')
+    logger.error('Employee account creation failed.', {
+      code: error.code || 'unknown',
+      message: error.message || String(error),
+    })
+    throw new HttpsError('internal', 'Could not create the employee account. Check the createEmployee function logs for details.')
   }
 })
 
@@ -206,6 +225,122 @@ exports.deleteTaskAttachment = onCall(async (request) => {
     metadata: { taskId, name: metadata.name },
   })
   return { deleted: true }
+})
+
+async function countSubcollectionDocuments(collectionRef) {
+  const snapshot = await collectionRef.count().get()
+  return snapshot.data().count
+}
+
+async function deleteTaskAttachmentFiles(taskRef, taskId) {
+  const attachmentsRef = taskRef.collection('attachments')
+  let count = 0
+  let cursor = null
+
+  while (true) {
+    let query = attachmentsRef.orderBy(FieldPath.documentId()).limit(400)
+    if (cursor) query = query.startAfter(cursor)
+    const snapshot = await query.get()
+    if (snapshot.empty) break
+
+    for (const attachment of snapshot.docs) {
+      const metadata = attachment.data()
+      const expectedPath = `task-attachments/${taskId}/${metadata.ownerId}/${attachment.id}`
+      if (metadata.storagePath !== expectedPath) {
+        throw new HttpsError(
+          'failed-precondition',
+          `Task attachment ${attachment.id} has an unexpected storage path.`,
+        )
+      }
+      await getDefaultStorageBucket().file(expectedPath).delete({ ignoreNotFound: true })
+      count += 1
+    }
+
+    cursor = snapshot.docs[snapshot.docs.length - 1]
+    if (snapshot.size < 400) break
+  }
+
+  return count
+}
+
+async function permanentlyDeleteWorkspaceData() {
+  const counts = {
+    conversations: 0,
+    messages: 0,
+    paymentRecords: 0,
+    amendments: 0,
+    tasks: 0,
+    taskAttachments: 0,
+    taskReminders: 0,
+    reports: 0,
+    exportHistory: 0,
+    notifications: 0,
+  }
+
+  for (const collectionName of [
+    'conversations',
+    'paymentRecords',
+    'amendments',
+    'tasks',
+    'taskReminders',
+    'reports',
+    'exportHistory',
+    'notifications',
+  ]) {
+    const collectionRef = db.collection(collectionName)
+    while (true) {
+      const snapshot = await collectionRef.limit(400).get()
+      if (snapshot.empty) break
+
+      for (const entry of snapshot.docs) {
+        if (collectionName === 'conversations') {
+          counts.messages += await countSubcollectionDocuments(entry.ref.collection('messages'))
+        } else if (collectionName === 'tasks') {
+          counts.taskAttachments += await deleteTaskAttachmentFiles(entry.ref, entry.id)
+        }
+        await db.recursiveDelete(entry.ref)
+        counts[collectionName] += 1
+      }
+    }
+  }
+
+  return counts
+}
+
+exports.permanentlyDeleteWorkspaceData = onCall({ timeoutSeconds: 540 }, async (request) => {
+  const profile = await requireAdmin(request)
+  const reset = await db.doc('settings/workspaceReset').get()
+  if (reset.exists && reset.data().status !== 'restored') {
+    throw new HttpsError(
+      'failed-precondition',
+      'Restore the pending workspace reset before permanently deleting data.',
+    )
+  }
+
+  let counts
+  try {
+    counts = await permanentlyDeleteWorkspaceData()
+  } catch (error) {
+    logger.error('Permanent workspace data deletion stopped partway through.', {
+      code: error.code || 'unknown',
+      message: error.message || String(error),
+    })
+    throw new HttpsError(
+      'internal',
+      `Permanent deletion stopped partway through. Run it again to finish. ${error.message || error}`,
+    )
+  }
+
+  await db.collection('auditLogs').add({
+    actorUid: request.auth.uid,
+    actorName: profile.name || '',
+    action: 'workspace.permanently_deleted',
+    targetId: 'workspace',
+    createdAt: FieldValue.serverTimestamp(),
+    metadata: counts,
+  })
+
+  return counts
 })
 
 async function notifyUsers(eventId, userIds, title, message, metadata = {}) {

@@ -28,6 +28,14 @@ export async function createEmployeeAccount({ name, email }) {
   return result.data
 }
 
+export async function permanentlyDeleteWorkspaceData(actor) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can permanently delete workspace data.')
+  if (!functions) throw new Error('Firebase Functions is not configured.')
+  const permanentlyDelete = httpsCallable(functions, 'permanentlyDeleteWorkspaceData', { timeout: 540000 })
+  const result = await permanentlyDelete({})
+  return result.data
+}
+
 export function subscribeToCollection(name, { role, uid }, onData, onError) {
   if (!db) {
     onError(new Error('Firebase is not configured.'))
@@ -343,94 +351,6 @@ export async function restoreWorkspaceData(actor) {
     throw new Error(`Restore stopped partway through. Retry restoration from Settings. ${error.message}`)
   }
   return { batchId, status: 'restored' }
-}
-
-const permanentChatDeletePageSize = 400
-
-async function deleteChatDocuments(collectionRef) {
-  let count = 0
-
-  while (true) {
-    const snapshot = await getDocs(query(collectionRef, limit(permanentChatDeletePageSize)))
-    if (snapshot.empty) break
-
-    const batch = writeBatch(db)
-    snapshot.docs.forEach((entry) => batch.delete(entry.ref))
-    await batch.commit()
-    count += snapshot.size
-  }
-
-  return count
-}
-
-export async function permanentlyDeleteAllChats(actor) {
-  if (actor.role !== 'admin') throw new Error('Only administrators can permanently delete chats.')
-  const resetStatus = await getWorkspaceResetStatus()
-  if (resetStatus && resetStatus.status !== 'restored') {
-    throw new Error('Restore the pending workspace reset before permanently deleting chats.')
-  }
-
-  let archivedCount = 0
-  let deletedMessages = 0
-  let deletedNotifications = 0
-  let deletedConversations = 0
-  let cursor = null
-  const conversationsRef = collection(db, 'conversations')
-
-  try {
-    while (true) {
-      const constraints = [limit(permanentChatDeletePageSize)]
-      if (cursor) constraints.unshift(startAfter(cursor))
-      const snapshot = await getDocs(query(conversationsRef, ...constraints))
-      if (snapshot.empty) break
-
-      const batch = writeBatch(db)
-      let updates = 0
-      snapshot.docs.forEach((entry) => {
-        if (entry.data().archivedAt) return
-        batch.update(entry.ref, {
-          archivedAt: serverTimestamp(),
-          archivedBy: actor.uid,
-          updatedBy: actor.uid,
-          updatedAt: serverTimestamp(),
-        })
-        updates += 1
-      })
-      if (updates) await batch.commit()
-      archivedCount += updates
-      cursor = snapshot.docs[snapshot.docs.length - 1]
-      if (snapshot.size < permanentChatDeletePageSize) break
-    }
-
-    while (true) {
-      const snapshot = await getDocs(query(conversationsRef, limit(permanentChatDeletePageSize)))
-      if (snapshot.empty) break
-
-      for (const conversation of snapshot.docs) {
-        deletedMessages += await deleteChatDocuments(
-          collection(db, 'conversations', conversation.id, 'messages'),
-        )
-        deletedNotifications += await deleteChatDocuments(query(
-          collection(db, 'notifications'),
-          where('metadata.conversationId', '==', conversation.id),
-        ))
-      }
-
-      const batch = writeBatch(db)
-      snapshot.docs.forEach((entry) => batch.delete(entry.ref))
-      await batch.commit()
-      deletedConversations += snapshot.size
-    }
-  } catch (error) {
-    throw new Error(
-      `Permanent chat deletion stopped after removing ${deletedConversations} conversations, `
-      + `${deletedMessages} messages, and ${deletedNotifications} notifications. `
-      + `Some chats may already be archived or deleted; run the action again to finish. `
-      + `${error.message || error}`,
-    )
-  }
-
-  return { archivedCount, deletedConversations, deletedMessages, deletedNotifications }
 }
 
 export async function createTask(data, actor) {

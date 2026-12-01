@@ -11,7 +11,7 @@ import {
   archiveAmendment, archivePaymentRecord, createAccount, createAmendment, createConversation,
   createEmployeeAccount, createPaymentRecord, createTask, dateLabel, deleteConversationMessage,
   downloadCsv, getWorkspaceResetStatus, listReportData, markNotificationRead, markPresence,
-  permanentlyDeleteAllChats, recordReportExport, resetWorkspaceData, restoreWorkspaceData,
+  permanentlyDeleteWorkspaceData, recordReportExport, resetWorkspaceData, restoreWorkspaceData,
   resubmitPaymentCorrection, reviewAmendment, reviewPayment, saveOrganizationSettings, sendConversationMessage,
   subscribeToCollection, subscribeToMessages, subscribeToOrganizationSettings, updateAccount,
   updateTaskStatus, updateUserStatus,
@@ -484,10 +484,10 @@ export default function TrxFlow() {
     }
   }
 
-  const handlePermanentChatDelete = async () => {
+  const handlePermanentWorkspaceDelete = async () => {
     let counts
     const succeeded = await runAction(async () => {
-      counts = await permanentlyDeleteAllChats(session)
+      counts = await permanentlyDeleteWorkspaceData(session)
     })
     return succeeded ? counts : null
   }
@@ -602,7 +602,7 @@ export default function TrxFlow() {
           onSave={(settings) => runAction(() => saveOrganizationSettings(settings, session))}
           onReset={handleWorkspaceReset}
           onRestore={handleWorkspaceRestore}
-          onDeleteChats={handlePermanentChatDelete}
+          onDeleteWorkspaceData={handlePermanentWorkspaceDelete}
         />}
         {page === 'System Health' && <Health firebaseEnabled={firebaseEnabled} dataError={dataError} lastSync={lastSync} />}
       </main>
@@ -1068,12 +1068,12 @@ function Reports({ preview, onClosePreview, onPrint, onExport }) {
     : []
   return <><div className="report-cards">{reports.map(([key, title, description]) => <article key={key}><FileText/><div><h3>{title}</h3><p>{description}</p></div><div className="inline-actions"><button className="filter-button" onClick={() => onPrint(key)}>Preview / PDF</button><button className="filter-button" onClick={() => onExport(key)}>Export CSV</button></div></article>)}</div><section className="panel"><p>Reports use currently authorized Firestore records, limited to 5,000 rows. CSV exports contain full record fields; print reports are formatted for saving as PDF.</p></section>{preview && <section className="print-preview"><div className="print-actions"><button className="primary" onClick={() => window.print()}>Print / Save as PDF</button><button className="secondary" onClick={onClosePreview}>Close preview</button></div><header><h2>{reports.find(([key]) => key === preview.name)?.[1] || preview.name}</h2><p>{preview.records.length} records · Generated {preview.generatedAt.toLocaleString()}</p></header><div className="table-wrap"><table><thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{preview.records.map((record, index) => <tr key={record.id || index}>{columns.map((column) => <td key={column}>{reportValue(record[column])}</td>)}</tr>)}</tbody></table></div></section>}</>
 }
-function SettingsPage({ settings, backupRuns, loading, onSave, onReset, onRestore, onDeleteChats }) {
+function SettingsPage({ settings, backupRuns, loading, onSave, onReset, onRestore, onDeleteWorkspaceData }) {
   const [name, setName] = useState(settings.name || 'TRX FLOW')
   const [currency, setCurrency] = useState(settings.currency || 'USD')
   const [resetStatus, setResetStatus] = useState(null)
   const [resetStatusError, setResetStatusError] = useState('')
-  const [chatDeleteStatus, setChatDeleteStatus] = useState('')
+  const [permanentDeleteStatus, setPermanentDeleteStatus] = useState('')
 
   useEffect(() => {
     getWorkspaceResetStatus()
@@ -1094,16 +1094,17 @@ function SettingsPage({ settings, backupRuns, loading, onSave, onReset, onRestor
     if (status) setResetStatus(status)
   }
 
-  const deleteChats = async () => {
-    if (!window.confirm('Permanently delete every conversation, message, and chat notification? This cannot be undone. Other workspace data will not be changed.')) return
-    if (window.prompt('Type DELETE to permanently remove all chats.') !== 'DELETE') return
-    setChatDeleteStatus('')
-    const counts = await onDeleteChats()
+  const deleteWorkspaceData = async () => {
+    if (!window.confirm('Permanently delete all workspace data: conversations and messages, payment records, amendments, tasks and attachments, reports, exports, notifications, and task reminders? Users, accounts, settings, and audit history will be kept. This cannot be undone.')) return
+    if (window.prompt('Type DELETE to permanently remove all workspace data.') !== 'DELETE') return
+    setPermanentDeleteStatus('')
+    const counts = await onDeleteWorkspaceData()
     if (counts) {
-      setChatDeleteStatus(
-        `Permanently deleted ${counts.deletedConversations} conversations, `
-        + `${counts.deletedMessages} messages, and ${counts.deletedNotifications} chat notifications.`,
-      )
+      const summary = Object.entries(counts)
+        .filter(([, count]) => count > 0)
+        .map(([name, count]) => `${count} ${name}`)
+        .join(', ')
+      setPermanentDeleteStatus(`Permanently deleted${summary ? `: ${summary}` : ' no records were found'}.`)
     }
   }
 
@@ -1138,10 +1139,10 @@ function SettingsPage({ settings, backupRuns, loading, onSave, onReset, onRestor
       </div>
     </article>
     <article className="panel workspace-reset">
-      <h3>Permanently delete all chats</h3>
-      <p>Deletes all conversations, their messages, and related chat notifications permanently. This cannot be undone. Restore any pending workspace reset first. Payment records, amendments, tasks, reports, users, and settings are not affected.</p>
-      {chatDeleteStatus && <p className="workspace-reset-status" role="status">{chatDeleteStatus}</p>}
-      <button className="reject-button" disabled={loading || resetIsPending} onClick={deleteChats}>Permanently delete all chats</button>
+      <h3>Permanently delete workspace data</h3>
+      <p>Permanently deletes conversations and messages, payment records, amendments, tasks and their attachment files, reports, exports, notifications, and task reminders. This cannot be undone. Users, accounts, organization settings, and audit history are kept. Restore any pending workspace reset first.</p>
+      {permanentDeleteStatus && <p className="workspace-reset-status" role="status">{permanentDeleteStatus}</p>}
+      <button className="reject-button" disabled={loading || resetIsPending} onClick={deleteWorkspaceData}>Permanently delete workspace data</button>
     </article>
   </section>
 }
