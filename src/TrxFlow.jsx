@@ -1,21 +1,25 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from 'firebase/auth'
-import { doc, getDoc } from 'firebase/firestore'
+import { doc, getDoc, onSnapshot } from 'firebase/firestore'
 import { auth, db, firebaseEnabled } from './firebase'
 import './TrxFlowEnhancements.css'
 import {
-  createAccount, createAmendment, createConversation, createPaymentRecord, createTask, dateLabel,
-  downloadCsv, listReportData, recordReportExport,
+  archiveAmendment, archivePaymentRecord, createAccount, createAmendment, createConversation,
+  createPaymentRecord, createTask, dateLabel, deleteConversationMessage,
+  downloadCsv, listReportData, markNotificationRead, markPresence, recordReportExport,
   resubmitPaymentCorrection, reviewAmendment, reviewPayment, saveOrganizationSettings, sendConversationMessage,
-  subscribeToCollection, subscribeToMessages, subscribeToOrganizationSettings, updateAccount, updateTaskStatus,
+  subscribeToCollection, subscribeToMessages, subscribeToOrganizationSettings, updateAccount,
+  updateTaskStatus, updateUserStatus,
 } from './services/data'
 import {
   LayoutDashboard, Users, Building2, ReceiptText, ClipboardCheck,
   MessageSquare, FileText, Settings, Activity, Search, Sun, Moon,
   Plus, ArrowUpRight, MoreHorizontal, CheckCircle2, Clock3,
-  X, Menu, ChevronDown, ShieldCheck, Send
+  X, Menu, ChevronDown, ShieldCheck, Send, Bell, Trash2
 } from 'lucide-react'
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+
+const EMPTY_MESSAGES = []
 
 function Login({ onLogin, onResetPassword, startupError }) {
   const [role, setRole] = useState('admin')
@@ -75,6 +79,18 @@ function Status({ value }) {
   return <span className={`status ${type}`}><i />{value}</span>
 }
 
+function timestampMillis(value) {
+  if (value?.toMillis) return value.toMillis()
+  if (value?.toDate) return value.toDate().getTime()
+  if (value instanceof Date) return value.getTime()
+  return value ? new Date(value).getTime() : 0
+}
+
+function isOnline(presence) {
+  const lastSeen = timestampMillis(presence?.lastSeenAt)
+  return lastSeen > 0 && Date.now() - lastSeen < 150_000
+}
+
 export default function TrxFlow() {
   const [session, setSession] = useState(null)
   const [authLoading, setAuthLoading] = useState(firebaseEnabled)
@@ -86,7 +102,10 @@ export default function TrxFlow() {
   const [accountToEdit, setAccountToEdit] = useState(null)
   const [amendmentRecord, setAmendmentRecord] = useState(null)
   const [correctionRecord, setCorrectionRecord] = useState(null)
-  const [data, setData] = useState({ accounts: [], paymentRecords: [], tasks: [], users: [], conversations: [], amendments: [] })
+  const [data, setData] = useState({
+    accounts: [], paymentRecords: [], tasks: [], users: [], conversations: [],
+    amendments: [], notifications: [], presence: [],
+  })
   const [organizationSettings, setOrganizationSettings] = useState({})
   const [reportPreview, setReportPreview] = useState(null)
   const [lastSync, setLastSync] = useState(null)
@@ -94,6 +113,9 @@ export default function TrxFlow() {
   const [authStartupError, setAuthStartupError] = useState('')
   const [actionError, setActionError] = useState('')
   const [actionLoading, setActionLoading] = useState(false)
+  const [reviewDialog, setReviewDialog] = useState(null)
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
+  const [selectedConversationId, setSelectedConversationId] = useState('')
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -151,7 +173,7 @@ export default function TrxFlow() {
 
   useEffect(() => {
     if (!session?.uid || !firebaseEnabled) return undefined
-    const sources = ['accounts', 'paymentRecords', 'tasks', 'users', 'conversations', 'amendments']
+    const sources = ['accounts', 'paymentRecords', 'tasks', 'users', 'conversations', 'amendments', 'notifications', 'presence']
     const unsubscribers = sources.map((name) => subscribeToCollection(
       name,
       session,
@@ -170,11 +192,31 @@ export default function TrxFlow() {
       setOrganizationSettings,
       (error) => setDataErrors((current) => ({ ...current, settings: error.message })),
     )
+    const updatePresence = () => markPresence(session.uid)
+      .then(() => setDataErrors((current) => {
+        const next = { ...current }
+        delete next.presence
+        return next
+      }))
+      .catch((error) => setDataErrors((current) => ({ ...current, presence: error.message })))
+    updatePresence()
+    const presenceTimer = window.setInterval(updatePresence, 60_000)
     return () => {
+      window.clearInterval(presenceTimer)
       unsubscribers.forEach((unsubscribe) => unsubscribe())
       unsubscribeSettings()
     }
   }, [session])
+
+  useEffect(() => {
+    if (!session?.uid || !db) return undefined
+    return onSnapshot(doc(db, 'users', session.uid), (snapshot) => {
+      if (!snapshot.exists() || snapshot.data().status !== 'active') {
+        setAuthStartupError('Your account has been blocked. Contact an administrator.')
+        signOut(auth).catch((error) => setAuthStartupError(error.message))
+      }
+    }, (error) => setDataErrors((current) => ({ ...current, profile: error.message })))
+  }, [session?.uid])
   const dataError = Object.entries(dataErrors).map(([source, message]) => `${source}: ${message}`).join(' · ')
 
   const handleLogin = async ({ email, password, selectedRole }) => {
@@ -246,10 +288,12 @@ export default function TrxFlow() {
     (session.role === 'admin' || a.status !== 'Archived')
     && `${a.id} ${a.name} ${a.assignedToName || ''}`.toLowerCase().includes(search.toLowerCase()),
   )
-  const filteredPayments = data.paymentRecords.filter((record) => `${record.id} ${record.accountName} ${record.referenceNumber} ${record.createdByName} ${record.status}`.toLowerCase().includes(search.toLowerCase()))
+  const searchedPayments = data.paymentRecords.filter((record) =>
+    `${record.id} ${record.accountName} ${record.referenceNumber} ${record.createdByName} ${record.status}`.toLowerCase().includes(search.toLowerCase()))
+  const filteredPayments = searchedPayments.filter((record) => !record.archivedAt)
   const searchResults = search.trim() ? [
     ...data.accounts.map((item) => ({ type: 'Account', title: item.name, target: 'Accounts', text: `${item.id} ${item.name}` })),
-    ...data.paymentRecords.map((item) => ({ type: 'Payment', title: item.referenceNumber || item.id.slice(0, 8), target: 'Payment Records', text: `${item.referenceNumber} ${item.accountName} ${item.status}` })),
+    ...filteredPayments.map((item) => ({ type: 'Payment', title: item.referenceNumber || item.id.slice(0, 8), target: 'Payment Records', text: `${item.referenceNumber} ${item.accountName} ${item.status}` })),
     ...data.amendments.map((item) => ({ type: 'Amendment', title: item.referenceNumber || item.originalRecordId, target: 'Amendments', text: `${item.referenceNumber} ${item.originalRecordId} ${item.reason} ${item.status}` })),
     ...data.users.map((item) => ({ type: 'Employee', title: item.name || item.email, target: 'Employees', text: `${item.name} ${item.email}` })),
     ...data.tasks.map((item) => ({ type: 'Task', title: item.title, target: 'Tasks', text: `${item.title} ${item.description}` })),
@@ -299,9 +343,11 @@ export default function TrxFlow() {
   }
 
   const handleReviewAmendment = async (amendment, status) => {
-    const note = status === 'Rejected' ? window.prompt('Reason for rejecting this amendment:') || '' : ''
-    if (status === 'Rejected' && !note.trim()) return
-    await runAction(() => reviewAmendment(amendment, status, session, note.trim()))
+    if (status === 'Rejected') {
+      setReviewDialog({ type: 'amendment', item: amendment, status })
+      return
+    }
+    await runAction(() => reviewAmendment(amendment, status, session))
   }
 
   const handleCreate = async (form) => {
@@ -359,12 +405,40 @@ export default function TrxFlow() {
   }
 
   const handleReviewPayment = async (record, decision) => {
-    let note = ''
-    if (decision !== 'approve') {
-      note = window.prompt(decision === 'correction' ? 'Reason for requesting a correction:' : 'Reason for rejecting this record:') || ''
-      if (!note.trim()) return
+    if (decision === 'approve') {
+      await runAction(() => reviewPayment(record, decision, session))
+      return
     }
-    await runAction(() => reviewPayment(record, decision, session, note.trim()))
+    setReviewDialog({ type: 'payment', item: record, decision })
+  }
+
+  const submitReviewNote = async (note) => {
+    if (!reviewDialog) return
+    const saved = await runAction(() => reviewDialog.type === 'payment'
+      ? reviewPayment(reviewDialog.item, reviewDialog.decision, session, note)
+      : reviewAmendment(reviewDialog.item, reviewDialog.status, session, note))
+    if (saved) setReviewDialog(null)
+  }
+
+  const handleArchivePayment = async (record) => {
+    const archived = !record.archivedAt
+    const action = archived ? 'archive' : 'restore'
+    if (!window.confirm(`${action === 'archive' ? 'Archive' : 'Restore'} payment record ${record.referenceNumber || record.id}? Archived records are retained for audit.`)) return
+    await runAction(() => archivePaymentRecord(record, session, archived))
+  }
+
+  const handleArchiveAmendment = async (amendment) => {
+    const archived = !amendment.archivedAt
+    const action = archived ? 'archive' : 'restore'
+    if (!window.confirm(`${action === 'archive' ? 'Archive' : 'Restore'} this amendment? The record will be retained for audit.`)) return
+    await runAction(() => archiveAmendment(amendment, session, archived))
+  }
+
+  const handleUserStatus = async (user) => {
+    const status = user.status === 'disabled' ? 'active' : 'disabled'
+    const action = status === 'disabled' ? 'Block' : 'Unblock'
+    if (!window.confirm(`${action} ${user.name || user.email || 'this user'}?${status === 'disabled' ? ' Their active session will be signed out and access to app data will be blocked.' : ''}`)) return
+    await runAction(() => updateUserStatus(user, status, session))
   }
 
   const resetEmployeePassword = async (email) => {
@@ -394,7 +468,7 @@ export default function TrxFlow() {
     {sidebar && <button className="sidebar-backdrop" aria-label="Close navigation" onClick={() => setSidebar(false)} />}
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
       <div className="brand"><div className="brand-mark">T</div><div><strong>{organizationSettings.name || 'TRX FLOW'}</strong><span>Operations</span></div></div>
-      <nav>{nav.map(([label, Icon]) => <button key={label} className={page === label ? 'active' : ''} onClick={() => { setPage(label); setSidebar(false) }}><Icon size={18}/><span>{label}</span>{label === 'Messages' && <b>3</b>}</button>)}</nav>
+      <nav>{nav.map(([label, Icon]) => <button key={label} className={page === label ? 'active' : ''} onClick={() => { setPage(label); setSidebar(false) }}><Icon size={18}/><span>{label}</span>{label === 'Messages' && data.notifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length > 0 && <b>{data.notifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length}</b>}</button>)}</nav>
       <div className="sidebar-user"><div className="avatar">OM</div><div><strong>{session.name}</strong><span>{session.role === 'admin' ? 'Administrator' : 'Employee'}</span></div><ChevronDown size={15}/></div>
     </aside>
 
@@ -402,7 +476,7 @@ export default function TrxFlow() {
       <header className="topbar">
         <button className="icon-button menu-button" onClick={() => setSidebar(true)}><Menu size={20}/></button>
         <div className="global-search"><Search size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search accounts, records, employees..." aria-label="Search authorized records"/><kbd>⌘ K</kbd>{searchResults.length > 0 && <div className="global-search-results">{searchResults.map((item, index) => <button key={`${item.type}-${index}`} onClick={() => { setPage(item.target); setSearch('') }}><span>{item.type}</span><strong>{item.title || 'Untitled'}</strong></button>)}</div>}</div>
-        <div className="top-actions"><button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={18}/> : <Moon size={18}/>}</button><button className="top-avatar" aria-label="Sign out" onClick={handleLogout}>{session.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</button></div>
+        <div className="top-actions"><button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme">{theme === 'dark' ? <Sun size={18}/> : <Moon size={18}/>}</button><button className="icon-button notification-button" aria-label={`Notifications${data.notifications.filter((notification) => !notification.read).length ? `, ${data.notifications.filter((notification) => !notification.read).length} unread` : ''}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}><Bell size={18}/>{data.notifications.some((notification) => !notification.read) && <i/>}</button><button className="top-avatar" aria-label="Sign out" onClick={handleLogout}>{session.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</button></div>
       </header>
 
       <main className="content">
@@ -412,11 +486,11 @@ export default function TrxFlow() {
 
         {page === 'Dashboard' && <Dashboard setPage={setPage} data={data} />}
         {page === 'Accounts' && <Accounts data={filteredAccounts} role={session.role} onEdit={setAccountToEdit} onArchive={archiveAccount} />}
-        {page === 'Payment Records' && <Payments data={filteredPayments} users={data.users} role={session.role} currentUid={session.uid} onReview={handleReviewPayment} onAmend={setAmendmentRecord} onCorrect={setCorrectionRecord} />}
-        {page === 'Amendments' && <Amendments data={data.amendments} users={data.users} role={session.role} onReview={handleReviewAmendment} />}
-        {page === 'Employees' && <Employees data={data.users.filter((person) => `${person.name} ${person.email}`.toLowerCase().includes(search.toLowerCase()))} onReset={(email) => runAction(() => resetEmployeePassword(email))} loading={actionLoading} />}
+        {page === 'Payment Records' && <Payments data={searchedPayments} users={data.users} role={session.role} currentUid={session.uid} onReview={handleReviewPayment} onAmend={setAmendmentRecord} onCorrect={setCorrectionRecord} onArchive={handleArchivePayment} loading={actionLoading} />}
+        {page === 'Amendments' && <Amendments data={data.amendments} users={data.users} role={session.role} onReview={handleReviewAmendment} onArchive={handleArchiveAmendment} loading={actionLoading} />}
+        {page === 'Employees' && <Employees data={data.users.filter((person) => `${person.name} ${person.email}`.toLowerCase().includes(search.toLowerCase()))} presence={data.presence} onReset={(email) => runAction(() => resetEmployeePassword(email))} onStatus={handleUserStatus} loading={actionLoading} />}
         {page === 'Tasks' && <Tasks data={data.tasks.filter((task) => `${task.title} ${task.description}`.toLowerCase().includes(search.toLowerCase()))} employees={data.users} role={session.role} onStatus={(task, status) => runAction(() => updateTaskStatus(task, status, session))} />}
-        {page === 'Messages' && <Messages conversations={data.conversations} users={data.users} session={session} onStart={(form) => runAction(() => handleCreate(form))} />}
+        {page === 'Messages' && <Messages conversations={data.conversations} users={data.users} presence={data.presence} session={session} selectedId={selectedConversationId} onSelectConversation={setSelectedConversationId} onStart={(form) => runAction(() => handleCreate(form))} onDelete={(conversationId, message) => runAction(() => deleteConversationMessage(conversationId, message, session))} />}
         {page === 'Reports' && <Reports preview={reportPreview} onClosePreview={() => setReportPreview(null)} onPrint={(name) => runAction(() => handleReportPreview(name))} onExport={(name) => runAction(() => handleReportExport(name))} />}
         {page === 'Settings' && <SettingsPage key={`${organizationSettings.name || ''}-${organizationSettings.currency || ''}`} settings={organizationSettings} onSave={(settings) => runAction(() => saveOrganizationSettings(settings, session))} />}
         {page === 'System Health' && <Health firebaseEnabled={firebaseEnabled} dataError={dataError} lastSync={lastSync} />}
@@ -427,25 +501,55 @@ export default function TrxFlow() {
     {amendmentRecord && <AmendmentModal record={amendmentRecord} onClose={() => setAmendmentRecord(null)} onSubmit={handleCreateAmendment} loading={actionLoading} />}
     {correctionRecord && <CorrectionModal record={correctionRecord} accounts={data.accounts} onClose={() => setCorrectionRecord(null)} onSubmit={handleResubmitCorrection} loading={actionLoading} />}
     {accountToEdit && <EditAccountModal account={accountToEdit} employees={data.users} onClose={() => setAccountToEdit(null)} onSubmit={handleUpdateAccount} loading={actionLoading} />}
+    {reviewDialog && <ReviewNoteModal
+      title={reviewDialog.type === 'payment'
+        ? reviewDialog.decision === 'correction' ? 'Request a correction' : 'Reject payment record'
+        : 'Reject amendment'}
+      prompt={reviewDialog.type === 'payment'
+        ? reviewDialog.decision === 'correction' ? 'Explain what needs to be corrected.' : 'Provide a reason for rejection.'
+        : 'Provide a reason for rejecting this amendment.'}
+      loading={actionLoading}
+      onClose={() => setReviewDialog(null)}
+      onSubmit={submitReviewNote}
+    />}
+    {notificationsOpen && <NotificationCenter
+      notifications={data.notifications}
+      loading={actionLoading}
+      onClose={() => setNotificationsOpen(false)}
+      onOpen={(notification) => {
+        const target = notification.metadata?.conversationId ? 'Messages'
+          : notification.metadata?.recordId ? 'Payment Records'
+            : notification.metadata?.amendmentId ? 'Amendments'
+              : notification.metadata?.taskId ? 'Tasks'
+                : notification.metadata?.accountId ? 'Accounts'
+                  : null
+        if (notification.metadata?.conversationId) setSelectedConversationId(notification.metadata.conversationId)
+        if (target) setPage(target)
+        if (!notification.read) runAction(() => markNotificationRead(notification))
+        setNotificationsOpen(false)
+      }}
+      onMarkRead={(notification) => runAction(() => markNotificationRead(notification))}
+    />}
   </div>
 }
 
 function Dashboard({ setPage, data }) {
-  const pending = data.paymentRecords.filter((record) => record.status === 'Pending Review').length
-  const approved = data.paymentRecords.filter((record) => record.status === 'Approved')
+  const paymentRecords = data.paymentRecords.filter((record) => !record.archivedAt)
+  const pending = paymentRecords.filter((record) => record.status === 'Pending Review').length
+  const approved = paymentRecords.filter((record) => record.status === 'Approved')
   const approvedTotal = approved.reduce((sum, record) => sum + Number(record.amount || 0), 0)
   const stats = [
     ['Accounts', data.accounts.length], ['Employees', data.users.filter((user) => user.role === 'employee').length],
     ['Pending records', pending], ['Approved value', new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(approvedTotal)],
   ]
-  const records = data.paymentRecords.slice(0, 3)
+  const records = paymentRecords.slice(0, 3)
   const statuses = ['Approved', 'Pending Review', 'Rejected'].map((status) => ({
     status,
-    count: data.paymentRecords.filter((record) => record.status === status).length,
+    count: paymentRecords.filter((record) => record.status === status).length,
   }))
-  const total = data.paymentRecords.length || 1
+  const total = paymentRecords.length || 1
   return <><div className="stats-grid">{stats.map(([title, value]) => <article className="stat-card" key={title}><div className="stat-top"><span>{title}</span><MoreHorizontal size={17}/></div><strong>{value}</strong><div className="change"><span>Live Firestore data</span></div></article>)}</div>
-    <div className="dashboard-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h3>Payment activity</h3><p>Latest recorded payment amounts</p></div></div><div className="chart-summary"><strong>{records.length} recent records</strong></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><AreaChart data={data.paymentRecords.slice(0, 8).map((record, index) => ({ name: record.referenceNumber || `Record ${index + 1}`, amount: Number(record.amount || 0) }))}><defs><linearGradient id="blue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#4f7cff" stopOpacity={0.28}/><stop offset="95%" stopColor="#4f7cff" stopOpacity={0}/></linearGradient></defs><XAxis dataKey="name" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false}/><Tooltip/><Area type="monotone" dataKey="amount" stroke="#4f7cff" strokeWidth={2.5} fill="url(#blue)"/></AreaChart></ResponsiveContainer></div></section>
+    <div className="dashboard-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h3>Payment activity</h3><p>Latest recorded payment amounts</p></div></div><div className="chart-summary"><strong>{records.length} recent records</strong></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><AreaChart data={paymentRecords.slice(0, 8).map((record, index) => ({ name: record.referenceNumber || `Record ${index + 1}`, amount: Number(record.amount || 0) }))}><defs><linearGradient id="blue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#4f7cff" stopOpacity={0.28}/><stop offset="95%" stopColor="#4f7cff" stopOpacity={0}/></linearGradient></defs><XAxis dataKey="name" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false}/><Tooltip/><Area type="monotone" dataKey="amount" stroke="#4f7cff" strokeWidth={2.5} fill="url(#blue)"/></AreaChart></ResponsiveContainer></div></section>
     <section className="panel"><div className="panel-heading"><div><h3>Record status</h3><p>Current approval pipeline</p></div></div><div className="status-chart"><div className="donut"><div><strong>{pending}</strong><span>Pending</span></div></div><div className="legend">{statuses.map(({ status, count }) => <p key={status}><i className={status === 'Approved' ? 'approved' : status === 'Rejected' ? 'rejected' : 'pending'}/><span>{status}</span><strong>{Math.round(count / total * 100)}%</strong></p>)}</div></div></section></div>
     <section className="panel table-panel"><div className="panel-heading"><div><h3>Recent payment records</h3><p>Latest submissions</p></div><button className="link-button" onClick={() => setPage('Payment Records')}>View all <ArrowUpRight size={14}/></button></div><PaymentTable rows={records} users={data.users} /></section>
   </>
@@ -472,19 +576,30 @@ function Accounts({ data, role, onEdit, onArchive }) {
   return <section className="panel table-panel"><div className="table-toolbar"><div><h3>All accounts</h3><p>{filtered.length} accounts found</p></div><div className="toolbar-actions"><select aria-label="Filter accounts by status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}><option value="all">All statuses</option>{['Active', 'Inactive', 'Review', 'Archived'].map((value) => <option key={value}>{value}</option>)}</select><select aria-label="Filter accounts by type" value={type} onChange={(event) => { setType(event.target.value); setPage(1) }}><option value="all">All types</option>{['Business', 'Enterprise', 'Individual'].map((value) => <option key={value}>{value}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>Account</th><th>Assigned to</th><th>Type</th><th>Status</th><th>Created</th>{role === 'admin' && <th>Actions</th>}</tr></thead><tbody>{visible.map((a) => <tr key={a.id}><td><div className="account-name"><div className="account-icon"><Building2 size={16}/></div><div><strong>{a.name}</strong><span>{a.id}</span></div></div></td><td>{a.assignedToName || (a.assignedEmployees || []).join(', ') || 'Unassigned'}</td><td>{a.type || '—'}</td><td><Status value={a.status || 'Active'}/></td><td>{dateLabel(a.createdAt)}</td>{role === 'admin' && <td><div className="inline-actions"><button onClick={() => onEdit(a)}>Edit</button>{a.status !== 'Archived' && <button className="reject-button" onClick={() => onArchive(a)}>Archive</button>}</div></td>}</tr>)}</tbody></table>{filtered.length === 0 && <p className="empty-state">No accounts available for this account.</p>}</div><Pagination page={page} pageSize={pageSize} total={filtered.length} onChange={setPage}/></section>
 }
 
-function PaymentTable({ rows, users = [], role, currentUid, onReview, onAmend, onCorrect }) { return <div className="table-wrap"><table><thead><tr><th>Record</th><th>Account</th><th>Employee</th><th>Amount</th><th>Date</th><th>Status</th>{(role === 'admin' || role === 'employee') && <th>Action</th>}</tr></thead><tbody>{rows.map(r => <tr key={r.id}><td><strong>{r.referenceNumber || r.id.slice(0, 8)}</strong></td><td>{r.accountName || r.accountId || '—'}</td><td>{users.find((user) => user.id === r.createdBy)?.name || r.createdBy}</td><td className="amount">{new Intl.NumberFormat(undefined, { style: 'currency', currency: r.currency || 'USD' }).format(Number(r.amount || 0))}</td><td>{dateLabel(r.date || r.createdAt)}</td><td><Status value={r.status || 'Draft'}/>{r.reviewNote && <small className="review-note">{r.reviewNote}</small>}</td>{role === 'admin' && <td>{r.status === 'Pending Review' ? <div className="inline-actions">{r.createdBy !== currentUid && <button className="approve-button" onClick={() => onReview(r, 'approve')}>Approve</button>}<button className="reject-button" onClick={() => onReview(r, 'reject')}>Reject</button><button onClick={() => onReview(r, 'correction')}>Request correction</button></div> : '—'}</td>}{role === 'employee' && <td>{r.status === 'Approved' ? <button className="filter-button" onClick={() => onAmend(r)}>Request amendment</button> : r.status === 'Correction Requested' ? <button className="filter-button" onClick={() => onCorrect(r)}>Submit correction</button> : '—'}</td>}</tr>)}</tbody></table>{rows.length === 0 && <p className="empty-state">No payment records yet.</p>}</div> }
-function Payments({ data, users, role, currentUid, onReview, onAmend, onCorrect }) {
+function PaymentTable({ rows, users = [], role, currentUid, onReview, onAmend, onCorrect, onArchive, loading }) {
+  return <div className="table-wrap"><table><thead><tr><th>Record</th><th>Account</th><th>Employee</th><th>Amount</th><th>Date</th><th>Status</th>{(role === 'admin' || role === 'employee') && <th>Action</th>}</tr></thead><tbody>{rows.map((record) => <tr key={record.id} className={record.archivedAt ? 'archived-row' : ''}><td><strong>{record.referenceNumber || record.id.slice(0, 8)}</strong></td><td>{record.accountName || record.accountId || '—'}</td><td>{users.find((user) => user.id === record.createdBy)?.name || record.createdBy}</td><td className="amount">{new Intl.NumberFormat(undefined, { style: 'currency', currency: record.currency || 'USD' }).format(Number(record.amount || 0))}</td><td>{dateLabel(record.date || record.createdAt)}</td><td><Status value={record.archivedAt ? 'Archived' : record.status || 'Draft'}/>{record.reviewNote && <small className="review-note">{record.reviewNote}</small>}</td>{role === 'admin' && <td><div className="inline-actions">{!record.archivedAt && record.status === 'Pending Review' && <>{record.createdBy !== currentUid && <button className="approve-button" disabled={loading} onClick={() => onReview(record, 'approve')}>Approve</button>}<button className="reject-button" disabled={loading} onClick={() => onReview(record, 'reject')}>Reject</button><button className="request-button" disabled={loading} onClick={() => onReview(record, 'correction')}>Request correction</button></> }<button className={record.archivedAt ? 'restore-button' : 'archive-button'} disabled={loading} onClick={() => onArchive(record)}>{record.archivedAt ? 'Restore' : 'Archive'}</button></div></td>}{role === 'employee' && <td>{record.status === 'Approved' ? <button className="filter-button" onClick={() => onAmend(record)}>Request amendment</button> : record.status === 'Correction Requested' ? <button className="filter-button" onClick={() => onCorrect(record)}>Submit correction</button> : '—'}</td>}</tr>)}</tbody></table>{rows.length === 0 && <p className="empty-state">No payment records yet.</p>}</div>
+}
+
+function Payments({ data, users, role, currentUid, onReview, onAmend, onCorrect, onArchive, loading }) {
   const [status, setStatus] = useState('all')
+  const [showArchived, setShowArchived] = useState(false)
   const [page, setPage] = useState(1)
   const pageSize = 10
-  const filtered = data.filter((record) => status === 'all' || record.status === status)
+  const filtered = data.filter((record) => (showArchived || !record.archivedAt)
+    && (status === 'all' || record.status === status))
   const visible = filtered.slice((page - 1) * pageSize, page * pageSize)
-  return <section className="panel table-panel"><div className="table-toolbar"><div><h3>Payment records</h3><p>{filtered.length} records · filter and review submissions</p></div><div className="toolbar-actions"><select aria-label="Filter payments by status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}><option value="all">All statuses</option>{['Draft', 'Pending Review', 'Approved', 'Correction Requested', 'Rejected', 'Cancelled'].map((value) => <option key={value}>{value}</option>)}</select></div></div><PaymentTable rows={visible} users={users} role={role} currentUid={currentUid} onReview={onReview} onAmend={onAmend} onCorrect={onCorrect}/><Pagination page={page} pageSize={pageSize} total={filtered.length} onChange={setPage}/></section>
+  return <section className="panel table-panel"><div className="table-toolbar"><div><h3>Payment records</h3><p>{filtered.length} records · filter and review submissions</p></div><div className="toolbar-actions">{role === 'admin' && <label className="archive-toggle"><input type="checkbox" checked={showArchived} onChange={(event) => { setShowArchived(event.target.checked); setPage(1) }}/>Show archived</label>}<select aria-label="Filter payments by status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}><option value="all">All statuses</option>{['Draft', 'Pending Review', 'Approved', 'Correction Requested', 'Rejected', 'Cancelled'].map((value) => <option key={value}>{value}</option>)}</select></div></div><PaymentTable rows={visible} users={users} role={role} currentUid={currentUid} onReview={onReview} onAmend={onAmend} onCorrect={onCorrect} onArchive={onArchive} loading={loading}/><Pagination page={page} pageSize={pageSize} total={filtered.length} onChange={setPage}/></section>
 }
-function Amendments({ data, users, role, onReview }) { return <section className="panel table-panel"><div className="table-toolbar"><div><h3>Payment amendments</h3><p>Approved original records remain unchanged; amendment decisions are stored separately.</p></div></div><div className="table-wrap"><table><thead><tr><th>Original record</th><th>Requested by</th><th>Reason</th><th>Proposed changes</th><th>Status</th>{role === 'admin' && <th>Review</th>}</tr></thead><tbody>{data.map((amendment) => <tr key={amendment.id}><td>{amendment.referenceNumber || amendment.originalRecordId}</td><td>{users.find((user) => user.id === amendment.createdBy)?.name || amendment.createdBy}</td><td>{amendment.reason}</td><td>{Object.entries(amendment.proposedChanges || {}).map(([key, value]) => `${key}: ${value}`).join(', ')}</td><td><Status value={amendment.status}/>{amendment.reviewNote && <small className="review-note">{amendment.reviewNote}</small>}</td>{role === 'admin' && <td>{amendment.status === 'Pending Review' ? <div className="inline-actions"><button className="approve-button" onClick={() => onReview(amendment, 'Approved')}>Approve</button><button className="reject-button" onClick={() => onReview(amendment, 'Rejected')}>Reject</button></div> : '—'}</td>}</tr>)}</tbody></table>{data.length === 0 && <p className="empty-state">No amendment requests found.</p>}</div></section> }
-function Employees({ data, onReset, loading }) {
+function Amendments({ data, users, role, onReview, onArchive, loading }) {
+  const [showArchived, setShowArchived] = useState(false)
+  const visible = data.filter((amendment) => showArchived || !amendment.archivedAt)
+  return <section className="panel table-panel"><div className="table-toolbar"><div><h3>Payment amendments</h3><p>Approved original records remain unchanged; amendment decisions are stored separately.</p></div>{role === 'admin' && <label className="archive-toggle"><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)}/>Show archived</label>}</div><div className="table-wrap"><table><thead><tr><th>Original record</th><th>Requested by</th><th>Reason</th><th>Proposed changes</th><th>Status</th>{role === 'admin' && <th>Actions</th>}</tr></thead><tbody>{visible.map((amendment) => <tr key={amendment.id} className={amendment.archivedAt ? 'archived-row' : ''}><td>{amendment.referenceNumber || amendment.originalRecordId}</td><td>{users.find((user) => user.id === amendment.createdBy)?.name || amendment.createdBy}</td><td>{amendment.reason}</td><td>{Object.entries(amendment.proposedChanges || {}).map(([key, value]) => `${key}: ${value}`).join(', ')}</td><td><Status value={amendment.archivedAt ? 'Archived' : amendment.status}/>{amendment.reviewNote && <small className="review-note">{amendment.reviewNote}</small>}</td>{role === 'admin' && <td><div className="inline-actions">{!amendment.archivedAt && amendment.status === 'Pending Review' && <><button className="approve-button" disabled={loading} onClick={() => onReview(amendment, 'Approved')}>Approve</button><button className="reject-button" disabled={loading} onClick={() => onReview(amendment, 'Rejected')}>Reject</button></>}<button className={amendment.archivedAt ? 'restore-button' : 'archive-button'} disabled={loading} onClick={() => onArchive(amendment)}>{amendment.archivedAt ? 'Restore' : 'Archive'}</button></div></td>}</tr>)}</tbody></table>{visible.length === 0 && <p className="empty-state">No amendment requests found.</p>}</div></section>
+}
+
+function Employees({ data, presence, onReset, onStatus, loading }) {
   const employees = data.filter((person) => person.role === 'employee')
-  return <><section className="panel"><h3>Managing staff on the free Firebase plan</h3><p>Create or disable Authentication accounts in Firebase Console. Then add or update the matching <code>users/{'{uid}'}</code> profile in Firestore with <code>role: "employee"</code> and <code>status: "active"</code>. This app cannot administer Firebase Authentication accounts without a paid backend.</p></section><section className="panel table-panel"><div className="table-toolbar"><div><h3>Team members</h3><p>{employees.length} employees</p></div></div><div className="table-wrap"><table><thead><tr><th>Employee</th><th>Employee ID</th><th>Role</th><th>Status</th><th>Access</th></tr></thead><tbody>{employees.map((employee) => <tr key={employee.id}><td><div className="employee"><div className="employee-avatar">{(employee.name || employee.email || 'U').split(' ').map((part) => part[0]).join('')}</div><div><strong>{employee.name || 'Employee'}</strong><span>{employee.email}</span></div></div></td><td>{employee.id.slice(0, 8)}</td><td>Employee</td><td><Status value={employee.status === 'disabled' ? 'Inactive' : 'Active'}/></td><td><button disabled={loading || !employee.email} onClick={() => onReset(employee.email)}>Send password reset</button></td></tr>)}</tbody></table>{employees.length === 0 && <p className="empty-state">No employees found.</p>}</div></section></>
+  const presenceByUid = new Map(presence.map((entry) => [entry.id, entry]))
+  return <><section className="panel"><h3>Managing staff access</h3><p>Blocking a user sets their profile status to disabled, signs out their active app session, and prevents access under the Firestore rules. It does not delete the Firebase Authentication account.</p></section><section className="panel table-panel"><div className="table-toolbar"><div><h3>Team members</h3><p>{employees.length} employees</p></div></div><div className="table-wrap"><table><thead><tr><th>Employee</th><th>Employee ID</th><th>Presence</th><th>Status</th><th>Access</th></tr></thead><tbody>{employees.map((employee) => <tr key={employee.id}><td><div className="employee"><div className="employee-avatar">{(employee.name || employee.email || 'U').split(' ').map((part) => part[0]).join('')}</div><div><strong>{employee.name || 'Employee'}</strong><span>{employee.email}</span></div></div></td><td>{employee.id.slice(0, 8)}</td><td><Status value={isOnline(presenceByUid.get(employee.id)) ? 'Online' : 'Offline'}/></td><td><Status value={employee.status === 'disabled' ? 'Inactive' : 'Active'}/></td>  <td><div className="inline-actions"><button className={employee.status === 'disabled' ? 'restore-button' : 'reject-button'} disabled={loading} onClick={() => onStatus(employee)}>{employee.status === 'disabled' ? 'Unblock' : 'Block'}</button><button disabled={loading || !employee.email} onClick={() => onReset(employee.email)}>Send password reset</button></div></td></tr>)}</tbody></table>{employees.length === 0 && <p className="empty-state">No employees found.</p>}</div></section></>
 }
 
 function Tasks({ data, employees, role, onStatus }) {
@@ -571,26 +686,68 @@ function EditAccountModal({ account, employees, onClose, onSubmit, loading }) {
   </form></section></div>
 }
 
-function Messages({ conversations, users, session, onStart }) {
-  const [selectedId, setSelectedId] = useState('')
-  const [messages, setMessages] = useState([])
+function Messages({ conversations, users, presence, session, selectedId, onSelectConversation, onStart, onDelete }) {
+  const [messagesByConversation, setMessagesByConversation] = useState({})
   const chatBodyRef = useRef(null)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
-  const timestampMillis = (value) => {
-    if (value?.toMillis) return value.toMillis()
-    if (value?.toDate) return value.toDate().getTime()
-    if (value instanceof Date) return value.getTime()
-    return value ? new Date(value).getTime() : 0
-  }
-  const orderedConversations = [...conversations].sort((a, b) => timestampMillis(b.updatedAt || b.createdAt) - timestampMillis(a.updatedAt || a.createdAt))
-  const orderedMessages = [...messages].sort((a, b) => timestampMillis(a.createdAt) - timestampMillis(b.createdAt))
-  const selected = orderedConversations.find((item) => item.id === selectedId) || orderedConversations[0]
+  const groupedConversations = useMemo(() => {
+    const groups = new Map()
+    conversations.forEach((conversation) => {
+      const otherUid = conversation.participants?.find((uid) => uid !== session.uid)
+      if (!otherUid) return
+      const group = groups.get(otherUid) || {
+        id: otherUid,
+        otherUid,
+        name: conversation.participantNames?.[otherUid] || 'Conversation',
+        conversations: [],
+      }
+      group.conversations.push(conversation)
+      groups.set(otherUid, group)
+    })
+
+    return [...groups.values()].map((group) => {
+      const latestFirst = [...group.conversations].sort(
+        (a, b) => timestampMillis(b.updatedAt || b.createdAt) - timestampMillis(a.updatedAt || a.createdAt),
+      )
+      return {
+        ...group,
+        conversations: latestFirst,
+        latestConversation: latestFirst[0],
+        name: latestFirst[0]?.participantNames?.[group.otherUid] || group.name,
+      }
+    })
+  }, [conversations, session.uid])
+  const presenceByUid = useMemo(() => new Map(presence.map((entry) => [entry.id, entry])), [presence])
+  const orderedConversations = useMemo(() => [...groupedConversations].sort((a, b) => {
+    const aSelected = a.id === selectedId || a.conversations.some((conversation) => conversation.id === selectedId)
+    const bSelected = b.id === selectedId || b.conversations.some((conversation) => conversation.id === selectedId)
+    if (aSelected !== bSelected) return aSelected ? -1 : 1
+    const aOnline = isOnline(presenceByUid.get(a.otherUid))
+    const bOnline = isOnline(presenceByUid.get(b.otherUid))
+    if (aOnline !== bOnline) return aOnline ? -1 : 1
+    return timestampMillis(b.latestConversation.updatedAt || b.latestConversation.createdAt)
+      - timestampMillis(a.latestConversation.updatedAt || a.latestConversation.createdAt)
+  }), [groupedConversations, presenceByUid, selectedId])
+  const selected = orderedConversations.find((group) => group.id === selectedId
+    || group.conversations.some((conversation) => conversation.id === selectedId)) || orderedConversations[0]
+  const selectedThreadIds = selected?.conversations.map((conversation) => conversation.id).sort().join(',') || ''
+  const messages = useMemo(() => {
+    if (!selectedThreadIds) return EMPTY_MESSAGES
+    return selectedThreadIds.split(',').flatMap((conversationId) =>
+      (messagesByConversation[conversationId] || []).map((message) => ({ ...message, conversationId })),
+    ).sort((a, b) => timestampMillis(a.createdAt) - timestampMillis(b.createdAt))
+  }, [messagesByConversation, selectedThreadIds])
   useEffect(() => {
-    if (!selected?.id) return undefined
-    return subscribeToMessages(selected.id, setMessages, (reason) => setError(reason.message))
-  }, [selected?.id])
+    if (!selectedThreadIds) return undefined
+    const unsubscribers = selectedThreadIds.split(',').map((conversationId) => subscribeToMessages(
+      conversationId,
+      (items) => setMessagesByConversation((current) => ({ ...current, [conversationId]: items })),
+      (reason) => setError(reason.message),
+    ))
+    return () => unsubscribers.forEach((unsubscribe) => unsubscribe())
+  }, [selectedThreadIds])
   useEffect(() => {
     if (chatBodyRef.current) chatBodyRef.current.scrollTop = chatBodyRef.current.scrollHeight
   }, [messages, selected?.id])
@@ -599,7 +756,7 @@ function Messages({ conversations, users, session, onStart }) {
     if (!draft.trim() || !selected?.id) return
     setSending(true)
     try {
-      await sendConversationMessage(selected.id, draft.trim(), session)
+      await sendConversationMessage(selected.latestConversation.id, draft.trim(), session)
       setDraft('')
       setError('')
     } catch (reason) {
@@ -608,9 +765,70 @@ function Messages({ conversations, users, session, onStart }) {
       setSending(false)
     }
   }
-  const names = selected?.participantNames || {}
-  const otherName = selected ? Object.entries(names).find(([uid]) => uid !== session.uid)?.[1] || 'Conversation' : 'Select a conversation'
-  return <section className="messages-layout"><aside><div className="conversation-search"><Search size={16}/><input placeholder="Conversations"/></div>{orderedConversations.map((conversation) => { const other = Object.entries(conversation.participantNames || {}).find(([uid]) => uid !== session.uid)?.[1] || 'Conversation'; return <button className={`conversation ${selected?.id === conversation.id ? 'selected' : ''}`} key={conversation.id} onClick={() => setSelectedId(conversation.id)}><div className="employee-avatar">{other.split(' ').map((part) => part[0]).join('').slice(0, 2)}</div><div><strong>{other}</strong><span>{conversation.lastMessage || 'No messages yet'}</span></div></button> })}</aside><div className="chat"><header><strong>{otherName}</strong><span>Internal conversation</span></header><div className="chat-body" ref={chatBodyRef}>{error && <p className="app-error">{error}</p>}{orderedMessages.map((message) => <div key={message.id} className={`bubble ${message.senderId === session.uid ? 'mine' : 'theirs'}`}><small>{message.senderId === session.uid ? session.name : otherName} · {dateLabel(message.createdAt)}</small><br/>{message.text}</div>)}{orderedMessages.length === 0 && <p className="empty-state">Choose a conversation to view messages.</p>}</div><form className="chat-footer" onSubmit={send}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={selected ? 'Write a message…' : 'Select a conversation'} disabled={!selected || sending}/><button disabled={!selected || !draft.trim() || sending} aria-label="Send message"><Send size={17}/></button></form></div>{session.role === 'admin' && <NewConversation users={users} onStart={onStart}/>}</section>
+  const otherName = selected?.name || 'Select a conversation'
+  const online = isOnline(presenceByUid.get(selected?.otherUid))
+  const removeMessage = async (message) => {
+    if (!window.confirm('Delete this message? It will be replaced by a deletion notice.')) return
+    try {
+      await onDelete(message.conversationId, message)
+      setError('')
+    } catch (reason) {
+      setError(reason?.message || 'Unable to delete this message.')
+    }
+  }
+  return <section className="messages-layout">
+    <aside>
+      <div className="conversation-search"><Search size={16}/><input placeholder="Conversations" aria-label="Search conversations"/></div>
+      {orderedConversations.map((thread) => {
+        const conversationOnline = isOnline(presenceByUid.get(thread.otherUid))
+        const initials = thread.name.split(' ').map((part) => part[0]).join('').slice(0, 2).toUpperCase()
+        return <button className={`conversation ${selected?.id === thread.id ? 'selected' : ''}`} key={thread.id} onClick={() => { onSelectConversation(thread.id); setError('') }}>
+          <div className="employee-avatar">{initials}</div>
+          <div><strong>{thread.name}</strong><span>{thread.latestConversation.lastMessage || 'No messages yet'}</span><small className={`presence-label ${conversationOnline ? 'online' : ''}`}>{conversationOnline ? 'Online' : 'Offline'}</small></div>
+        </button>
+      })}
+      {orderedConversations.length === 0 && <p className="empty-state">No conversations yet.</p>}
+    </aside>
+    <div className="chat">
+      <header><strong>{otherName}</strong><span className={`presence-label ${online ? 'online' : ''}`}>{selected ? online ? 'Online' : 'Offline' : 'Internal conversation'}</span></header>
+      <div className="chat-body" ref={chatBodyRef}>
+        {error && <p className="app-error" role="alert">{error}</p>}
+        {messages.map((message) => <div key={`${message.conversationId}-${message.id}`} className={`bubble ${message.senderId === session.uid ? 'mine' : 'theirs'} ${message.deletedAt ? 'deleted' : ''}`}>
+          <small>{message.senderId === session.uid ? session.name : otherName} · {dateLabel(message.createdAt)}</small><br/>
+          {message.deletedAt ? <em>This message was deleted</em> : <>{message.text}{(session.role === 'admin' || message.senderId === session.uid) && <button className="delete-message" aria-label="Delete message" title="Delete message" onClick={() => removeMessage(message)}><Trash2 size={13}/></button>}</>}
+        </div>)}
+        {messages.length === 0 && <p className="empty-state">{selected ? 'No messages in this conversation yet.' : 'Choose a conversation to view messages.'}</p>}
+      </div>
+      <form className="chat-footer" onSubmit={send}>
+        <input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={selected ? 'Write a message…' : 'Select a conversation'} disabled={!selected || sending}/>
+        <button disabled={!selected || !draft.trim() || sending} aria-label="Send message"><Send size={17}/></button>
+      </form>
+    </div>
+    {session.role === 'admin' && <NewConversation users={users} onStart={onStart}/>}
+  </section>
+}
+
+function ReviewNoteModal({ title, prompt, loading, onClose, onSubmit }) {
+  const [note, setNote] = useState('')
+  const submit = (event) => {
+    event.preventDefault()
+    if (note.trim()) onSubmit(note.trim())
+  }
+  return <div className="modal-backdrop" onMouseDown={onClose}><section className="modal" onMouseDown={(event) => event.stopPropagation()}><form onSubmit={submit}>
+    <div className="modal-heading"><div><span>Review decision</span><h2>{title}</h2></div><button type="button" className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={18}/></button></div>
+    <label className="review-reason">{prompt}<textarea required autoFocus value={note} onChange={(event) => setNote(event.target.value)} /></label>
+    <div className="modal-actions"><button type="button" className="secondary" disabled={loading} onClick={onClose}>Cancel</button><button className="reject-button" type="submit" disabled={loading || !note.trim()}>{loading ? 'Saving…' : 'Confirm decision'}</button></div>
+  </form></section></div>
+}
+
+function NotificationCenter({ notifications, loading, onClose, onOpen }) {
+  const ordered = [...notifications].sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))
+  return <section className="notification-popover" aria-label="Notifications">
+    <div className="notification-heading"><strong>Notifications</strong><button disabled={loading} onClick={onClose} aria-label="Close notifications"><X size={15}/></button></div>
+    {ordered.length === 0 ? <p className="empty-state">No notifications yet.</p> : ordered.slice(0, 12).map((notification) => <button className={`notification-item ${notification.read ? 'read' : 'unread'}`} key={notification.id} onClick={() => onOpen(notification)}>
+      <span className={`notice-dot ${notification.read ? '' : 'blue'}`}/><b>{notification.title || 'Notification'}</b><span>{notification.message || ''}</span><small>{dateLabel(notification.createdAt)}</small>
+    </button>)}
+  </section>
 }
 
 function NewConversation({ users, onStart }) {

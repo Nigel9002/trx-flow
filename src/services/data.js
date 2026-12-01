@@ -3,12 +3,15 @@ import {
   doc,
   documentId,
   addDoc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
   query,
   serverTimestamp,
   setDoc,
+  runTransaction,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore'
@@ -29,6 +32,8 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
     else if (name === 'users') constraints = [where(documentId(), '==', uid)]
     else if (name === 'conversations') constraints = [where('participants', 'array-contains', uid)]
     else if (name === 'amendments') constraints = [where('createdBy', '==', uid)]
+    else if (name === 'notifications') constraints = [where('userId', '==', uid)]
+    else if (name === 'presence') constraints = []
     else if (name === 'reports' || name === 'exportHistory' || name === 'settings') {
       onData([])
       return () => {}
@@ -38,14 +43,17 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
       return () => {}
     }
 
-    return onSnapshot(query(collectionRef, ...constraints), (snapshot) => {
+    const userQuery = constraints.length ? query(collectionRef, ...constraints) : collectionRef
+    return onSnapshot(userQuery, (snapshot) => {
       onData(snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() })))
     }, onError)
   }
 
   const adminQuery = name === 'conversations'
     ? query(collectionRef, where('participants', 'array-contains', uid))
-    : collectionRef
+    : name === 'notifications'
+      ? query(collectionRef, where('userId', '==', uid))
+      : collectionRef
 
   return onSnapshot(adminQuery, (snapshot) => {
     onData(snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() })))
@@ -72,6 +80,17 @@ export async function updateAccount(account, data, actor) {
   const batch = writeBatch(db)
   batch.update(accountRef, { ...data, updatedBy: actor.uid, updatedAt: serverTimestamp() })
   await batch.commit()
+}
+
+export async function updateUserStatus(user, status, actor) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can change user access.')
+  if (user.id === actor.uid) throw new Error('You cannot block your own administrator account.')
+  if (!['active', 'disabled'].includes(status)) throw new Error('Choose a valid user access status.')
+  await updateDoc(doc(db, 'users', user.id), {
+    status,
+    updatedBy: actor.uid,
+    updatedAt: serverTimestamp(),
+  })
 }
 
 export async function createPaymentRecord(data, actor) {
@@ -106,6 +125,16 @@ export async function reviewPayment(record, decision, actor, note = '') {
     history: [...(record.history || []), { status, actorUid: actor.uid, at: new Date().toISOString(), note }],
   })
   await batch.commit()
+}
+
+export async function archivePaymentRecord(record, actor, archived = true) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can archive payment records.')
+  await updateDoc(doc(db, 'paymentRecords', record.id), {
+    archivedAt: archived ? serverTimestamp() : null,
+    archivedBy: archived ? actor.uid : null,
+    updatedBy: actor.uid,
+    updatedAt: serverTimestamp(),
+  })
 }
 
 export async function resubmitPaymentCorrection(record, changes, actor) {
@@ -152,6 +181,16 @@ export async function reviewAmendment(amendment, status, actor, note = '') {
   await batch.commit()
 }
 
+export async function archiveAmendment(amendment, actor, archived = true) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can archive amendments.')
+  await updateDoc(doc(db, 'amendments', amendment.id), {
+    archivedAt: archived ? serverTimestamp() : null,
+    archivedBy: archived ? actor.uid : null,
+    updatedBy: actor.uid,
+    updatedAt: serverTimestamp(),
+  })
+}
+
 export async function createTask(data, actor) {
   const taskRef = doc(collection(db, 'tasks'))
   const batch = writeBatch(db)
@@ -173,6 +212,24 @@ export async function updateTaskStatus(task, status, actor) {
 }
 
 export async function createConversation(recipient, initialMessage, actor) {
+  const conversationsSnapshot = await getDocs(query(
+    collection(db, 'conversations'),
+    where('participants', 'array-contains', actor.uid),
+  ))
+  const existingConversation = conversationsSnapshot.docs
+    .map((entry) => ({ id: entry.id, ...entry.data() }))
+    .filter((conversation) => conversation.participants?.length === 2
+      && conversation.participants.includes(recipient.id))
+    .sort((a, b) => {
+      const time = (value) => value?.toMillis ? value.toMillis() : 0
+      return time(b.updatedAt || b.createdAt) - time(a.updatedAt || a.createdAt)
+    })[0]
+
+  if (existingConversation) {
+    await sendConversationMessage(existingConversation.id, initialMessage, actor)
+    return existingConversation.id
+  }
+
   const conversationRef = doc(collection(db, 'conversations'))
   await setDoc(conversationRef, {
     participants: [actor.uid, recipient.id],
@@ -188,7 +245,12 @@ export async function createConversation(recipient, initialMessage, actor) {
 
 export async function sendConversationMessage(conversationId, text, actor) {
   const conversationRef = doc(db, 'conversations', conversationId)
+  const conversationSnapshot = await getDoc(conversationRef)
+  if (!conversationSnapshot.exists()) throw new Error('This conversation is no longer available.')
+  const recipientUid = conversationSnapshot.data().participants.find((uid) => uid !== actor.uid)
+  if (!recipientUid) throw new Error('This conversation has no other participant.')
   const messageRef = doc(collection(db, 'conversations', conversationId, 'messages'))
+  const notificationRef = doc(db, 'notifications', `${conversationId}_${messageRef.id}_${recipientUid}`)
   const batch = writeBatch(db)
   batch.set(messageRef, {
     senderId: actor.uid,
@@ -196,7 +258,55 @@ export async function sendConversationMessage(conversationId, text, actor) {
     createdAt: serverTimestamp(),
   })
   batch.update(conversationRef, { lastMessage: text, updatedAt: serverTimestamp() })
+  batch.set(notificationRef, {
+    userId: recipientUid,
+    title: 'New internal message',
+    message: 'A colleague sent you a message.',
+    metadata: { conversationId, messageId: messageRef.id },
+    read: false,
+    createdAt: serverTimestamp(),
+  })
   await batch.commit()
+}
+
+export async function deleteConversationMessage(conversationId, message, actor) {
+  const conversationRef = doc(db, 'conversations', conversationId)
+  const messageRef = doc(db, 'conversations', conversationId, 'messages', message.id)
+  await runTransaction(db, async (transaction) => {
+    const [messageSnapshot, conversationSnapshot] = await Promise.all([
+      transaction.get(messageRef),
+      transaction.get(conversationRef),
+    ])
+    if (!messageSnapshot.exists() || !conversationSnapshot.exists()) {
+      throw new Error('This message is no longer available.')
+    }
+
+    const currentMessage = messageSnapshot.data()
+    if (currentMessage.deletedAt) throw new Error('This message has already been deleted.')
+    if (currentMessage.senderId !== actor.uid && actor.role !== 'admin') {
+      throw new Error('You cannot delete this message.')
+    }
+
+    transaction.update(messageRef, {
+      text: '',
+      deletedAt: serverTimestamp(),
+      deletedBy: actor.uid,
+    })
+    if (conversationSnapshot.data().lastMessage === currentMessage.text) {
+      transaction.update(conversationRef, {
+        lastMessage: 'Message deleted',
+        updatedAt: serverTimestamp(),
+      })
+    }
+  })
+}
+
+export async function markNotificationRead(notification) {
+  await updateDoc(doc(db, 'notifications', notification.id), { read: true })
+}
+
+export async function markPresence(uid) {
+  await setDoc(doc(db, 'presence', uid), { lastSeenAt: serverTimestamp() })
 }
 
 export function subscribeToMessages(conversationId, onData, onError) {

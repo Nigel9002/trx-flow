@@ -244,11 +244,18 @@ exports.auditPaymentCreated = onDocumentCreated('paymentRecords/{recordId}', asy
 exports.auditPaymentUpdated = onDocumentUpdated('paymentRecords/{recordId}', async (event) => {
   const before = event.data.before.data()
   const after = event.data.after.data()
-  const action = before.status !== after.status
-    ? `payment.${String(after.status).toLowerCase().replaceAll(' ', '_')}`
-    : 'payment.correction_resubmitted'
-  await writeAudit(event, action, event.params.recordId, after.reviewedBy || after.updatedBy, {
+  const archiveChanged = Boolean(before.archivedAt) !== Boolean(after.archivedAt)
+  const action = !before.archivedAt && after.archivedAt
+    ? 'payment.archived'
+    : before.archivedAt && !after.archivedAt
+      ? 'payment.restored'
+      : before.status !== after.status
+        ? `payment.${String(after.status).toLowerCase().replaceAll(' ', '_')}`
+        : 'payment.correction_resubmitted'
+  const actorUid = archiveChanged ? after.updatedBy : after.reviewedBy || after.updatedBy
+  await writeAudit(event, action, event.params.recordId, actorUid, {
     status: after.status,
+    archived: after.archivedAt != null,
     note: after.reviewNote || '',
   })
 })
@@ -285,9 +292,20 @@ exports.auditAmendmentCreated = onDocumentCreated('amendments/{amendmentId}', as
 })
 
 exports.auditAmendmentUpdated = onDocumentUpdated('amendments/{amendmentId}', async (event) => {
+  const before = event.data.before.data()
   const amendment = event.data.after.data()
-  await writeAudit(event, `payment.amendment_${amendment.status.toLowerCase()}`, event.params.amendmentId, amendment.reviewedBy, {
+  const archiveChanged = Boolean(before.archivedAt) !== Boolean(amendment.archivedAt)
+  const action = !before.archivedAt && amendment.archivedAt
+    ? 'payment.amendment_archived'
+    : before.archivedAt && !amendment.archivedAt
+      ? 'payment.amendment_restored'
+      : `payment.amendment_${amendment.status.toLowerCase()}`
+  const actorUid = archiveChanged
+    ? amendment.updatedBy
+    : amendment.reviewedBy || amendment.updatedBy
+  await writeAudit(event, action, event.params.amendmentId, actorUid, {
     originalRecordId: amendment.originalRecordId,
+    archived: amendment.archivedAt != null,
     note: amendment.reviewNote || '',
   })
 })
@@ -304,6 +322,15 @@ exports.auditMessageSent = onDocumentCreated('conversations/{conversationId}/mes
   const message = event.data.data()
   await writeAudit(event, 'message.sent', event.params.messageId, message.senderId, {
     conversationId: event.params.conversationId,
+  })
+
+  exports.auditMessageUpdated = onDocumentUpdated('conversations/{conversationId}/messages/{messageId}', async (event) => {
+    const before = event.data.before.data()
+    const after = event.data.after.data()
+    if (before.deletedAt != null || after.deletedAt == null) return
+    await writeAudit(event, 'message.deleted', event.params.messageId, after.deletedBy, {
+      conversationId: event.params.conversationId,
+    })
   })
 })
 
@@ -435,10 +462,25 @@ exports.notifyNewMessage = onDocumentCreated('conversations/{conversationId}/mes
   const message = event.data.data()
   const conversation = await db.doc(`conversations/${event.params.conversationId}`).get()
   if (!conversation.exists) return
-  await notifyUsers(
-    conversation.data().participants.filter((uid) => uid !== message.senderId),
-    'New internal message',
-    'A colleague sent you a message.',
-    { conversationId: event.params.conversationId },
-  )
+  const recipientIds = conversation.data().participants.filter((uid) => uid !== message.senderId)
+  await Promise.all(recipientIds.map(async (userId) => {
+    const notificationRef = db.collection('notifications').doc(
+      `${event.params.conversationId}_${event.params.messageId}_${userId}`,
+    )
+    await db.runTransaction(async (transaction) => {
+      const existing = await transaction.get(notificationRef)
+      if (existing.exists) return
+      transaction.create(notificationRef, {
+        userId,
+        title: 'New internal message',
+        message: 'A colleague sent you a message.',
+        metadata: {
+          conversationId: event.params.conversationId,
+          messageId: event.params.messageId,
+        },
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      })
+    })
+  }))
 })

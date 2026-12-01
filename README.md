@@ -47,16 +47,13 @@ The published build is served from the `docs` folder on the `main` branch, so it
 3. To rebuild after changing the app, make sure your local `.env` has the Firebase web-app values, then run:
 
    ```powershell
-   $env:GITHUB_ACTIONS = 'true'
-   $env:GITHUB_REPOSITORY = 'Nigel9002/trx-flow'
-   npm run build
-   Copy-Item dist\* docs\ -Recurse -Force
+   npm run build:pages
    ```
 
-   Commit and push the updated `docs` folder to `main`; GitHub Pages will publish it. The Firebase web configuration is included in client-side JavaScript and is not a password. Never commit admin passwords or service-account credentials.
+   Commit and push the updated `docs` folder to `main`; GitHub Pages will publish it. The output uses relative asset URLs, so it works from the repository subpath as well as a root hosting domain. The Firebase web configuration is included in client-side JavaScript and is not a password. Never commit admin passwords or service-account credentials.
 4. Add `nigel9002.github.io` to **Firebase Console → Authentication → Settings → Authorized domains** so sign-in works from the published domain.
 
-The repository-name base path is handled by Vite, including the static assets and service worker. Secure access to data with Firebase Authentication and Firestore rules.
+Vite emits relative paths for the app, static assets, and service worker so the same build works on GitHub Pages and Firebase Hosting. Secure access to data with Firebase Authentication and Firestore rules.
 
 ## Available features
 
@@ -64,10 +61,11 @@ The repository-name base path is handled by Vite, including the static assets an
 - Admin-managed accounts and employees (employee password reset emails use Firebase Authentication).
 - Live Firestore account, payment, task, employee, conversation, amendment, and settings views.
 - Account, payment, and task creation; payment review and employee task status updates.
-- Internal conversations, amendments, administrator CSV exports, and printable reports that can be saved as PDF.
+- Internal conversations with message deletion and in-app notifications, amendments, administrator CSV exports, and printable reports that can be saved as PDF.
+- Admin controls to block/unblock employee access, view presence, and archive/restore payment records and amendments without erasing their history.
 - Installable PWA shell with cached static assets and an offline page shell; Firebase data is not cached by the service worker.
 
-File uploads, document management, task attachments, automated notifications/reminders, and Cloud Functions-based employee provisioning are unavailable without paid-only Firebase services.
+File uploads, document management, task attachments, Cloud Functions-based payment/task notifications and reminders, and automated employee provisioning are unavailable without paid-only Firebase services. New-message notifications are created directly by the app.
 
 The UI intentionally does not process or verify money transfers. Payment records are bookkeeping submissions only.
 
@@ -76,5 +74,5 @@ The UI intentionally does not process or verify money transfers. Payment records
 - Passwords are handled only by Firebase Authentication and are never written to Firestore.
 - Employees cannot create users, change roles, review payments, or read other employees' records.
 - Client-side config files contain Firebase web-app identifiers only; never place service-account credentials or admin passwords in the frontend or `.env`.
-- Admin permissions are checked in Firestore rules.
+- Admin permissions are checked in Firestore rules. Payment records and amendments can be archived, but not permanently deleted.
 - Approved payment records are immutable through ordinary Firestore updates; corrections should be made through the amendments workflow.
