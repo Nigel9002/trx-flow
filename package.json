@@ -8,6 +8,7 @@
     "build": "vite build",
     "build:pages": "vite build --outDir docs",
     "lint": "oxlint",
+    "test:unit": "node --test tests/csv.test.js tests/payment-duplicates.test.js tests/backup-retention.test.js",
     "test:rules": "node --test --test-concurrency=1 tests/firestore.rules.test.js",
     "preview": "vite preview"
   },

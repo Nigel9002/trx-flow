@@ -2,13 +2,17 @@ const { initializeApp } = require('firebase-admin/app')
 const { getAuth } = require('firebase-admin/auth')
 const { FieldValue, getFirestore } = require('firebase-admin/firestore')
 const { getStorage } = require('firebase-admin/storage')
+const { GoogleAuth } = require('google-auth-library')
 const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require('firebase-functions/v2/firestore')
 const { HttpsError, onCall } = require('firebase-functions/v2/https')
 const { onSchedule } = require('firebase-functions/v2/scheduler')
+const { expiredBackupFiles } = require('./backup-retention.cjs')
 
 initializeApp()
 
 const db = getFirestore()
+const backupAuth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/datastore'] })
+const BACKUP_PREFIX = 'trx-flow-backups/'
 
 function getDefaultStorageBucket() {
   const firebaseConfig = JSON.parse(process.env.FIREBASE_CONFIG || '{}')
@@ -34,6 +38,7 @@ async function requireAdmin(request) {
   if (profile.role !== 'admin') {
     throw new HttpsError('permission-denied', 'Administrator access is required.')
   }
+  return profile
 }
 
 async function writeAudit(event, action, targetId, actorUid, metadata = {}) {
@@ -60,7 +65,7 @@ async function writeAccountHistory(event, action, accountId, actorUid, metadata 
 }
 
 exports.createEmployee = onCall(async (request) => {
-  await requireAdmin(request)
+  const adminProfile = await requireAdmin(request)
 
   const email = String(request.data?.email || '').trim().toLowerCase()
   const name = String(request.data?.name || '').trim()
@@ -79,15 +84,15 @@ exports.createEmployee = onCall(async (request) => {
       createdAt: FieldValue.serverTimestamp(),
       createdBy: request.auth.uid,
     })
-    const resetLink = await getAuth().generatePasswordResetLink(email)
     await db.collection('auditLogs').add({
       actorUid: request.auth.uid,
+      actorName: adminProfile.name || '',
       action: 'employee.created',
       targetId: user.uid,
       createdAt: FieldValue.serverTimestamp(),
       metadata: { email },
     })
-    return { uid: user.uid, email, resetLink }
+    return { uid: user.uid, email }
   } catch (error) {
     if (user) {
       await db.doc(`users/${user.uid}`).delete()
@@ -439,6 +444,74 @@ exports.sendTaskDueReminders = onSchedule(
       }
       cursor = page.docs.at(-1) || null
     } while (page.size === 500)
+  },
+)
+
+exports.dailyFirestoreBackup = onSchedule(
+  { schedule: 'every day 02:00', timeZone: 'Etc/UTC', maxInstances: 1 },
+  async () => {
+    const firebaseConfig = JSON.parse(process.env.FIREBASE_CONFIG || '{}')
+    const projectId = process.env.GCLOUD_PROJECT || firebaseConfig.projectId
+    const bucketName = process.env.BACKUP_STORAGE_BUCKET || firebaseConfig.storageBucket
+    if (!projectId || !bucketName) {
+      throw new Error('Firestore backups require a project ID and configured Cloud Storage bucket.')
+    }
+
+    const now = new Date()
+    const date = now.toISOString().slice(0, 10)
+    const backupRef = db.doc(`backupRuns/${date}`)
+    const existing = await backupRef.get()
+    if (existing.exists) {
+      const current = existing.data()
+      const startingAt = current.createdAt?.toDate?.().getTime() || 0
+      if (current.status === 'started'
+        || (current.status === 'starting' && now.getTime() - startingAt < 2 * 60 * 60 * 1000)) return
+    }
+
+    const bucket = getStorage().bucket(bucketName)
+    const prefix = `${BACKUP_PREFIX}${date}/${now.getTime()}`
+    await backupRef.set({
+      status: 'starting',
+      date,
+      outputUriPrefix: `gs://${bucketName}/${prefix}`,
+      createdAt: FieldValue.serverTimestamp(),
+    }, { merge: true })
+
+    try {
+      let pageToken
+      do {
+        const [files, nextQuery] = await bucket.getFiles({
+          prefix: BACKUP_PREFIX,
+          maxResults: 500,
+          autoPaginate: false,
+          pageToken,
+        })
+        for (const file of expiredBackupFiles(files)) await file.delete()
+        pageToken = nextQuery?.pageToken
+      } while (pageToken)
+
+      const client = await backupAuth.getClient()
+      const response = await client.request({
+        url: `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default):exportDocuments`,
+        method: 'POST',
+        data: {
+          outputUriPrefix: `gs://${bucketName}/${prefix}`,
+          namespaceIds: [],
+        },
+      })
+      await backupRef.set({
+        status: 'started',
+        operationName: response.data.name || '',
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+    } catch (error) {
+      await backupRef.set({
+        status: 'failed',
+        error: String(error.message || error).slice(0, 300),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true })
+      throw error
+    }
   },
 )
 

@@ -7,6 +7,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -16,8 +17,16 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore'
-import { db } from '../firebase'
+import { db, functions } from '../firebase'
 import { serializeCsv } from './csv'
+import { httpsCallable } from 'firebase/functions'
+
+export async function createEmployeeAccount({ name, email }) {
+  if (!functions) throw new Error('Firebase Functions is not configured.')
+  const createEmployee = httpsCallable(functions, 'createEmployee')
+  const result = await createEmployee({ name, email })
+  return result.data
+}
 
 export function subscribeToCollection(name, { role, uid }, onData, onError) {
   if (!db) {
@@ -58,6 +67,8 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
     ? query(collectionRef, where('participants', 'array-contains', uid))
     : name === 'notifications'
       ? query(collectionRef, where('userId', '==', uid))
+      : name === 'auditLogs' || name === 'backupRuns'
+        ? query(collectionRef, orderBy('createdAt', 'desc'), limit(100))
       : collectionRef
 
   return onSnapshot(adminQuery, (snapshot) => {

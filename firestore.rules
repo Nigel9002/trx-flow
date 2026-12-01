@@ -265,6 +265,11 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
+    match /backupRuns/{runId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     match /settings/{documentId} {
       allow read: if isActiveUser();
       allow create, update: if isAdmin() && request.resource.data.updatedBy == request.auth.uid;

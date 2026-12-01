@@ -390,6 +390,21 @@ test('admins can block and restore employee access but cannot block themselves',
   }))
 })
 
+test('only admins can read scheduled backup status and clients cannot write it', async () => {
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), 'backupRuns/2026-12-01'), {
+      status: 'started',
+      createdAt: serverTimestamp(),
+    })
+  })
+
+  const adminDatabase = environment.authenticatedContext('admin-1').firestore()
+  const employeeDatabase = environment.authenticatedContext('employee-1').firestore()
+  await assertSucceeds(getDoc(doc(adminDatabase, 'backupRuns/2026-12-01')))
+  await assertFails(getDoc(doc(employeeDatabase, 'backupRuns/2026-12-01')))
+  await assertFails(setDoc(doc(adminDatabase, 'backupRuns/client-write'), { status: 'started' }))
+})
+
 test('admins can archive and restore payment records without deleting their history', async () => {
   const adminDatabase = environment.authenticatedContext('admin-1').firestore()
   await assertSucceeds(updateDoc(doc(adminDatabase, 'paymentRecords/approved'), {

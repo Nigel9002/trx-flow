@@ -1,6 +1,7 @@
 import { initializeApp, getApps } from 'firebase/app'
 import { getAuth } from 'firebase/auth'
 import { getFirestore } from 'firebase/firestore'
+import { getFunctions } from 'firebase/functions'
 import { getAnalytics, isSupported } from 'firebase/analytics'
 
 const firebaseConfig = {
@@ -16,6 +17,7 @@ export const firebaseEnabled = Boolean(firebaseConfig.apiKey && firebaseConfig.p
 export const app = firebaseEnabled ? (getApps()[0] ?? initializeApp(firebaseConfig)) : null
 export const auth = app ? getAuth(app) : null
 export const db = app ? getFirestore(app) : null
+export const functions = app ? getFunctions(app) : null
 
 export const analytics = app
   ? isSupported().then((supported) => supported ? getAnalytics(app) : null)
