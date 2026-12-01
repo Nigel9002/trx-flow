@@ -10,12 +10,14 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   runTransaction,
   updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore'
 import { db } from '../firebase'
+import { serializeCsv } from './csv'
 
 export function subscribeToCollection(name, { role, uid }, onData, onError) {
   if (!db) {
@@ -26,7 +28,10 @@ export function subscribeToCollection(name, { role, uid }, onData, onError) {
   const collectionRef = collection(db, name)
   if (role !== 'admin') {
     let constraints
-    if (name === 'accounts') constraints = [where('assignedEmployees', 'array-contains', uid)]
+    if (name === 'accounts') constraints = [
+      where('assignedEmployees', 'array-contains', uid),
+      where('status', 'in', ['Active', 'Inactive', 'Review']),
+    ]
     else if (name === 'paymentRecords') constraints = [where('createdBy', '==', uid)]
     else if (name === 'tasks') constraints = [where('assignedTo', '==', uid)]
     else if (name === 'users') constraints = [where(documentId(), '==', uid)]
@@ -191,6 +196,232 @@ export async function archiveAmendment(amendment, actor, archived = true) {
   })
 }
 
+const workspaceResetCollections = [
+  'conversations', 'paymentRecords', 'amendments', 'tasks', 'reports', 'exportHistory', 'notifications',
+]
+const workspaceResetPageSize = 400
+
+async function updateWorkspaceResetCollection(name, actor, batchId, restore) {
+  const collectionRef = collection(db, name)
+  let cursor = null
+  let count = 0
+
+  while (true) {
+    const constraints = restore
+      ? [where('resetBatchId', '==', batchId), limit(workspaceResetPageSize)]
+      : [limit(workspaceResetPageSize)]
+    if (cursor) constraints.splice(constraints.length - 1, 0, startAfter(cursor))
+    const snapshot = await getDocs(query(collectionRef, ...constraints))
+    if (snapshot.empty) break
+
+    const batch = writeBatch(db)
+    let writes = 0
+    snapshot.docs.forEach((entry) => {
+      const data = entry.data()
+      if (restore) {
+        batch.update(entry.ref, {
+          archivedAt: null,
+          archivedBy: null,
+          resetBatchId: null,
+          updatedBy: actor.uid,
+          updatedAt: serverTimestamp(),
+        })
+        writes += 1
+        return
+      }
+      if (data.archivedAt || (name === 'notifications' && !data.metadata?.conversationId)) return
+      batch.update(entry.ref, {
+        archivedAt: serverTimestamp(),
+        archivedBy: actor.uid,
+        resetBatchId: batchId,
+        updatedBy: actor.uid,
+        updatedAt: serverTimestamp(),
+      })
+      writes += 1
+    })
+    if (writes) await batch.commit()
+    count += writes
+    cursor = snapshot.docs[snapshot.docs.length - 1]
+    if (snapshot.size < workspaceResetPageSize) break
+  }
+
+  return count
+}
+
+export async function getWorkspaceResetStatus() {
+  const snapshot = await getDoc(doc(db, 'settings', 'workspaceReset'))
+  return snapshot.exists() ? snapshot.data() : null
+}
+
+export async function resetWorkspaceData(actor) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can reset workspace data.')
+  const resetRef = doc(db, 'settings', 'workspaceReset')
+  const batchId = doc(collection(db, 'settings')).id
+  await runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(resetRef)
+    const previousStatus = snapshot.exists() ? snapshot.data().status : null
+    if (previousStatus && previousStatus !== 'restored') {
+      throw new Error('Restore the previous reset before starting another one.')
+    }
+    transaction.set(resetRef, {
+      batchId,
+      status: 'running',
+      startedBy: actor.uid,
+      startedAt: serverTimestamp(),
+      counts: {},
+      updatedBy: actor.uid,
+      updatedAt: serverTimestamp(),
+    })
+  })
+
+  const counts = {}
+  try {
+    for (const name of workspaceResetCollections) {
+      counts[name] = await updateWorkspaceResetCollection(name, actor, batchId, false)
+      await updateDoc(resetRef, { counts, updatedBy: actor.uid, updatedAt: serverTimestamp() })
+    }
+    await updateDoc(resetRef, {
+      status: 'completed',
+      completedAt: serverTimestamp(),
+      counts,
+      updatedBy: actor.uid,
+      updatedAt: serverTimestamp(),
+    })
+  } catch (error) {
+    await updateDoc(resetRef, {
+      status: 'partial',
+      counts,
+      error: error.message || 'An unknown error interrupted the reset.',
+      updatedBy: actor.uid,
+      updatedAt: serverTimestamp(),
+    })
+    throw new Error(`Reset stopped partway through. Restore the partial reset from Settings. ${error.message}`)
+  }
+  return { batchId, status: 'completed', counts }
+}
+
+export async function restoreWorkspaceData(actor) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can restore workspace data.')
+  const resetRef = doc(db, 'settings', 'workspaceReset')
+  const snapshot = await getDoc(resetRef)
+  if (!snapshot.exists() || !snapshot.data().batchId
+    || !['running', 'completed', 'partial', 'restoring', 'restore-partial'].includes(snapshot.data().status)) {
+    throw new Error('There is no restorable workspace reset.')
+  }
+  const { batchId } = snapshot.data()
+  await updateDoc(resetRef, { status: 'restoring', updatedBy: actor.uid, updatedAt: serverTimestamp() })
+
+  try {
+    for (const name of workspaceResetCollections) {
+      await updateWorkspaceResetCollection(name, actor, batchId, true)
+    }
+    await updateDoc(resetRef, {
+      status: 'restored',
+      restoredAt: serverTimestamp(),
+      updatedBy: actor.uid,
+      updatedAt: serverTimestamp(),
+      error: null,
+    })
+  } catch (error) {
+    await updateDoc(resetRef, {
+      status: 'restore-partial',
+      error: error.message || 'An unknown error interrupted restoration.',
+      updatedBy: actor.uid,
+      updatedAt: serverTimestamp(),
+    })
+    throw new Error(`Restore stopped partway through. Retry restoration from Settings. ${error.message}`)
+  }
+  return { batchId, status: 'restored' }
+}
+
+const permanentChatDeletePageSize = 400
+
+async function deleteChatDocuments(collectionRef) {
+  let count = 0
+
+  while (true) {
+    const snapshot = await getDocs(query(collectionRef, limit(permanentChatDeletePageSize)))
+    if (snapshot.empty) break
+
+    const batch = writeBatch(db)
+    snapshot.docs.forEach((entry) => batch.delete(entry.ref))
+    await batch.commit()
+    count += snapshot.size
+  }
+
+  return count
+}
+
+export async function permanentlyDeleteAllChats(actor) {
+  if (actor.role !== 'admin') throw new Error('Only administrators can permanently delete chats.')
+  const resetStatus = await getWorkspaceResetStatus()
+  if (resetStatus && resetStatus.status !== 'restored') {
+    throw new Error('Restore the pending workspace reset before permanently deleting chats.')
+  }
+
+  let archivedCount = 0
+  let deletedMessages = 0
+  let deletedNotifications = 0
+  let deletedConversations = 0
+  let cursor = null
+  const conversationsRef = collection(db, 'conversations')
+
+  try {
+    while (true) {
+      const constraints = [limit(permanentChatDeletePageSize)]
+      if (cursor) constraints.unshift(startAfter(cursor))
+      const snapshot = await getDocs(query(conversationsRef, ...constraints))
+      if (snapshot.empty) break
+
+      const batch = writeBatch(db)
+      let updates = 0
+      snapshot.docs.forEach((entry) => {
+        if (entry.data().archivedAt) return
+        batch.update(entry.ref, {
+          archivedAt: serverTimestamp(),
+          archivedBy: actor.uid,
+          updatedBy: actor.uid,
+          updatedAt: serverTimestamp(),
+        })
+        updates += 1
+      })
+      if (updates) await batch.commit()
+      archivedCount += updates
+      cursor = snapshot.docs[snapshot.docs.length - 1]
+      if (snapshot.size < permanentChatDeletePageSize) break
+    }
+
+    while (true) {
+      const snapshot = await getDocs(query(conversationsRef, limit(permanentChatDeletePageSize)))
+      if (snapshot.empty) break
+
+      for (const conversation of snapshot.docs) {
+        deletedMessages += await deleteChatDocuments(
+          collection(db, 'conversations', conversation.id, 'messages'),
+        )
+        deletedNotifications += await deleteChatDocuments(query(
+          collection(db, 'notifications'),
+          where('metadata.conversationId', '==', conversation.id),
+        ))
+      }
+
+      const batch = writeBatch(db)
+      snapshot.docs.forEach((entry) => batch.delete(entry.ref))
+      await batch.commit()
+      deletedConversations += snapshot.size
+    }
+  } catch (error) {
+    throw new Error(
+      `Permanent chat deletion stopped after removing ${deletedConversations} conversations, `
+      + `${deletedMessages} messages, and ${deletedNotifications} notifications. `
+      + `Some chats may already be archived or deleted; run the action again to finish. `
+      + `${error.message || error}`,
+    )
+  }
+
+  return { archivedCount, deletedConversations, deletedMessages, deletedNotifications }
+}
+
 export async function createTask(data, actor) {
   const taskRef = doc(collection(db, 'tasks'))
   const batch = writeBatch(db)
@@ -218,7 +449,8 @@ export async function createConversation(recipient, initialMessage, actor) {
   ))
   const existingConversation = conversationsSnapshot.docs
     .map((entry) => ({ id: entry.id, ...entry.data() }))
-    .filter((conversation) => conversation.participants?.length === 2
+    .filter((conversation) => !conversation.archivedAt
+      && conversation.participants?.length === 2
       && conversation.participants.includes(recipient.id))
     .sort((a, b) => {
       const time = (value) => value?.toMillis ? value.toMillis() : 0
@@ -343,22 +575,19 @@ export function subscribeToOrganizationSettings(onData, onError) {
 export async function listReportData(name, actor) {
   if (actor.role !== 'admin') throw new Error('Only administrators can export reports.')
   const snapshot = await getDocs(query(collection(db, name), limit(5000)))
-  return snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() }))
+  return snapshot.docs
+    .map((entry) => ({ id: entry.id, ...entry.data() }))
+    .filter((entry) => !entry.archivedAt)
 }
 
 export function downloadCsv(rows, fileName) {
-  if (!rows.length) throw new Error('There is no data to export.')
-  const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))]
-  const quote = (value) => `"${String(value ?? '').replaceAll('"', '""')}"`
-  const csv = [columns.map(quote).join(','), ...rows.map((row) => columns.map((key) => quote(
-    row[key]?.toDate ? row[key].toDate().toISOString() : row[key],
-  )).join(','))].join('\r\n')
+  const csv = serializeCsv(rows)
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = fileName
   anchor.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export function dateLabel(value) {

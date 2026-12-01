@@ -31,7 +31,7 @@ Copy `.env.example` to `.env` and provide the Firebase web-app configuration. Th
 5. Deploy Firestore rules, build the frontend, then deploy Hosting:
 
    ```powershell
-   npx firebase-tools deploy --only firestore:rules
+   npx firebase-tools deploy --only firestore
    npm run build
    npx firebase-tools deploy --only hosting
    ```
@@ -57,12 +57,14 @@ Vite emits relative paths for the app, static assets, and service worker so the 
 
 ## Available features
 
-- Firebase sign-in, session restoration, password-reset email, and sign-out.
+- Firebase sign-in, session restoration, password-reset email, and sign-out. The login screen automatically uses the role on the authenticated user's active Firestore profile.
 - Admin-managed accounts and employees (employee password reset emails use Firebase Authentication).
 - Live Firestore account, payment, task, employee, conversation, amendment, and settings views.
 - Account, payment, and task creation; payment review and employee task status updates.
 - Internal conversations with message deletion and in-app notifications, amendments, administrator CSV exports, and printable reports that can be saved as PDF.
 - Admin controls to block/unblock employee access, view presence, and archive/restore payment records and amendments without erasing their history.
+- An administrator-only workspace reset that reversibly archives conversations, payment records, amendments, tasks, reports, report exports, and chat notifications; the latest reset can be restored. Users, accounts, settings, and audit logs are retained.
+- An administrator-only option to permanently delete all conversations, their messages, and related chat notifications. It requires a typed confirmation and does not remove other workspace records.
 - Installable PWA shell with cached static assets and an offline page shell; Firebase data is not cached by the service worker.
 
 File uploads, document management, task attachments, Cloud Functions-based payment/task notifications and reminders, and automated employee provisioning are unavailable without paid-only Firebase services. New-message notifications are created directly by the app.
@@ -74,5 +76,5 @@ The UI intentionally does not process or verify money transfers. Payment records
 - Passwords are handled only by Firebase Authentication and are never written to Firestore.
 - Employees cannot create users, change roles, review payments, or read other employees' records.
 - Client-side config files contain Firebase web-app identifiers only; never place service-account credentials or admin passwords in the frontend or `.env`.
-- Admin permissions are checked in Firestore rules. Payment records and amendments can be archived, but not permanently deleted.
+- Admin permissions are checked in Firestore rules. Payment records and amendments can be archived, but not permanently deleted. Workspace reset archives records in batches and stores a reset marker so the latest reset can be restored. Permanent chat deletion is irreversible; administrators must type `DELETE` to confirm it.
 - Approved payment records are immutable through ordinary Firestore updates; corrections should be made through the amendments workflow.

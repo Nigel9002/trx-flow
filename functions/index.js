@@ -157,7 +157,7 @@ exports.deleteBusinessDocument = onCall(async (request) => {
     throw new HttpsError('failed-precondition', 'Document storage path does not match its owner.')
   }
 
-  await getDefaultStorageBucket().file(metadata.storagePath).delete()
+  await getDefaultStorageBucket().file(metadata.storagePath).delete({ ignoreNotFound: true })
   await documentRef.delete()
   await db.collection('auditLogs').add({
     actorUid: request.auth.uid,
@@ -190,7 +190,7 @@ exports.deleteTaskAttachment = onCall(async (request) => {
     throw new HttpsError('failed-precondition', 'Task attachment storage path does not match its owner.')
   }
 
-  await getDefaultStorageBucket().file(metadata.storagePath).delete()
+  await getDefaultStorageBucket().file(metadata.storagePath).delete({ ignoreNotFound: true })
   await attachmentRef.delete()
   await db.collection('auditLogs').add({
     actorUid: request.auth.uid,
@@ -203,16 +203,23 @@ exports.deleteTaskAttachment = onCall(async (request) => {
   return { deleted: true }
 })
 
-async function notifyUsers(userIds, title, message, metadata = {}) {
+async function notifyUsers(eventId, userIds, title, message, metadata = {}) {
   const uniqueIds = [...new Set(userIds.filter(Boolean))]
-  await Promise.all(uniqueIds.map((userId) => db.collection('notifications').add({
-    userId,
-    title,
-    message,
-    metadata,
-    read: false,
-    createdAt: FieldValue.serverTimestamp(),
-  })))
+  await Promise.all(uniqueIds.map(async (userId) => {
+    const notificationRef = db.collection('notifications').doc(`${eventId}_${userId}`)
+    await db.runTransaction(async (transaction) => {
+      const existing = await transaction.get(notificationRef)
+      if (existing.exists) return
+      transaction.create(notificationRef, {
+        userId,
+        title,
+        message,
+        metadata,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      })
+    })
+  }))
 }
 
 exports.auditAccountCreated = onDocumentCreated('accounts/{accountId}', async (event) => {
@@ -266,8 +273,17 @@ exports.auditTaskCreated = onDocumentCreated('tasks/{taskId}', async (event) => 
 })
 
 exports.auditTaskUpdated = onDocumentUpdated('tasks/{taskId}', async (event) => {
+  const before = event.data.before.data()
   const task = event.data.after.data()
-  await writeAudit(event, 'task.status_updated', event.params.taskId, task.updatedBy, { status: task.status })
+  const action = !before.archivedAt && task.archivedAt
+    ? 'task.archived'
+    : before.archivedAt && !task.archivedAt
+      ? 'task.restored'
+      : 'task.status_updated'
+  await writeAudit(event, action, event.params.taskId, task.updatedBy, {
+    status: task.status,
+    archived: task.archivedAt != null,
+  })
 })
 
 exports.auditDocumentUploaded = onDocumentCreated('documents/{documentId}', async (event) => {
@@ -278,6 +294,18 @@ exports.auditDocumentUploaded = onDocumentCreated('documents/{documentId}', asyn
 exports.auditOrganizationSettings = onDocumentWritten('settings/{settingId}', async (event) => {
   const settings = event.data.after.data()
   if (!settings) return
+  if (event.params.settingId === 'workspaceReset') {
+    if (['completed', 'partial', 'restored', 'restore-partial'].includes(settings.status)) {
+      await writeAudit(
+        event,
+        `workspace.reset.${settings.status}`,
+        settings.batchId,
+        settings.updatedBy || settings.startedBy,
+        { counts: settings.counts || {} },
+      )
+    }
+    return
+  }
   await writeAudit(event, 'settings.updated', event.params.settingId, settings.updatedBy, {
     name: settings.name,
     currency: settings.currency,
@@ -323,14 +351,14 @@ exports.auditMessageSent = onDocumentCreated('conversations/{conversationId}/mes
   await writeAudit(event, 'message.sent', event.params.messageId, message.senderId, {
     conversationId: event.params.conversationId,
   })
+})
 
-  exports.auditMessageUpdated = onDocumentUpdated('conversations/{conversationId}/messages/{messageId}', async (event) => {
-    const before = event.data.before.data()
-    const after = event.data.after.data()
-    if (before.deletedAt != null || after.deletedAt == null) return
-    await writeAudit(event, 'message.deleted', event.params.messageId, after.deletedBy, {
-      conversationId: event.params.conversationId,
-    })
+exports.auditMessageUpdated = onDocumentUpdated('conversations/{conversationId}/messages/{messageId}', async (event) => {
+  const before = event.data.before.data()
+  const after = event.data.after.data()
+  if (before.deletedAt != null || after.deletedAt == null) return
+  await writeAudit(event, 'message.deleted', event.params.messageId, after.deletedBy, {
+    conversationId: event.params.conversationId,
   })
 })
 
@@ -338,6 +366,7 @@ exports.notifyNewPayment = onDocumentCreated('paymentRecords/{recordId}', async 
   const payment = event.data.data()
   const admins = await db.collection('users').where('role', '==', 'admin').where('status', '==', 'active').get()
   await notifyUsers(
+    event.id,
     admins.docs.map((admin) => admin.id),
     'Payment record submitted',
     `${payment.createdByName || 'An employee'} submitted a payment record for review.`,
@@ -350,6 +379,7 @@ exports.notifyPaymentReview = onDocumentUpdated('paymentRecords/{recordId}', asy
   const after = event.data.after.data()
   if (before.status === after.status || !['Approved', 'Rejected', 'Correction Requested'].includes(after.status)) return
   await notifyUsers(
+    event.id,
     [after.createdBy],
     `Payment record ${after.status.toLowerCase()}`,
     `Your payment record ${event.params.recordId} was ${after.status.toLowerCase()}.`,
@@ -360,6 +390,7 @@ exports.notifyPaymentReview = onDocumentUpdated('paymentRecords/{recordId}', asy
 exports.notifyTaskAssignment = onDocumentCreated('tasks/{taskId}', async (event) => {
   const task = event.data.data()
   await notifyUsers(
+    event.id,
     [task.assignedTo],
     'New task assigned',
     task.title || 'A new task was assigned to you.',
@@ -379,6 +410,7 @@ exports.sendTaskDueReminders = onSchedule(
       page = await taskQuery.get()
       for (const taskDoc of page.docs) {
         const task = taskDoc.data()
+        if (task.archivedAt) continue
         if (typeof task.dueDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(task.dueDate)) continue
         if (task.status === 'Completed' || !task.assignedTo) continue
         const assignee = await db.doc(`users/${task.assignedTo}`).get()
@@ -413,6 +445,7 @@ exports.sendTaskDueReminders = onSchedule(
 exports.notifyAccountAssignment = onDocumentCreated('accounts/{accountId}', async (event) => {
   const account = event.data.data()
   await notifyUsers(
+    event.id,
     account.assignedEmployees || [],
     'Account assigned',
     account.name || 'An account was assigned to you.',
@@ -428,6 +461,7 @@ exports.notifyAccountReassignment = onDocumentUpdated('accounts/{accountId}', as
   const added = current.filter((uid) => !previous.includes(uid))
   if (!added.length) return
   await notifyUsers(
+    event.id,
     added,
     'Account assigned',
     after.name || 'An account was assigned to you.',
@@ -439,6 +473,7 @@ exports.notifyAmendmentRequest = onDocumentCreated('amendments/{amendmentId}', a
   const amendment = event.data.data()
   const admins = await db.collection('users').where('role', '==', 'admin').where('status', '==', 'active').get()
   await notifyUsers(
+    event.id,
     admins.docs.map((admin) => admin.id),
     'Payment amendment requested',
     amendment.reason,
@@ -451,6 +486,7 @@ exports.notifyAmendmentReview = onDocumentUpdated('amendments/{amendmentId}', as
   const after = event.data.after.data()
   if (before.status === after.status) return
   await notifyUsers(
+    event.id,
     [after.createdBy],
     `Amendment ${after.status.toLowerCase()}`,
     after.reviewNote || `Your amendment request was ${after.status.toLowerCase()}.`,

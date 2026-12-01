@@ -6,7 +6,8 @@ import './TrxFlowEnhancements.css'
 import {
   archiveAmendment, archivePaymentRecord, createAccount, createAmendment, createConversation,
   createPaymentRecord, createTask, dateLabel, deleteConversationMessage,
-  downloadCsv, listReportData, markNotificationRead, markPresence, recordReportExport,
+  downloadCsv, getWorkspaceResetStatus, listReportData, markNotificationRead, markPresence,
+  permanentlyDeleteAllChats, recordReportExport, resetWorkspaceData, restoreWorkspaceData,
   resubmitPaymentCorrection, reviewAmendment, reviewPayment, saveOrganizationSettings, sendConversationMessage,
   subscribeToCollection, subscribeToMessages, subscribeToOrganizationSettings, updateAccount,
   updateTaskStatus, updateUserStatus,
@@ -22,7 +23,6 @@ import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'rec
 const EMPTY_MESSAGES = []
 
 function Login({ onLogin, onResetPassword, startupError }) {
-  const [role, setRole] = useState('admin')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
@@ -34,7 +34,7 @@ function Login({ onLogin, onResetPassword, startupError }) {
     setError('')
     setLoading(true)
     try {
-      await onLogin({ email, password, selectedRole: role })
+      await onLogin({ email, password })
     } catch (caught) {
       setPassword('')
       const code = caught?.code || ''
@@ -65,7 +65,6 @@ function Login({ onLogin, onResetPassword, startupError }) {
         <label>Email address<input type="email" value={email} onChange={e => setEmail(e.target.value)} required /></label>
         <label>Password<div className="password-wrap"><input type={show ? 'text' : 'password'} value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" required /><button type="button" onClick={() => setShow(!show)}>{show ? 'Hide' : 'Show'}</button></div></label>
         <div className="login-options"><span className="login-hint">Authorized staff only</span><button type="button" className="link-button" onClick={() => onResetPassword(email)}>Forgot password?</button></div>
-        <div className="role-choice"><button type="button" className={role === 'admin' ? 'active' : ''} onClick={() => setRole('admin')}>Admin access</button><button type="button" className={role === 'employee' ? 'active' : ''} onClick={() => setRole('employee')}>Employee access</button></div>
         {displayError && <div className="login-error" role="alert">{displayError}</div>}
         <button className="primary login-submit" type="submit" disabled={loading}>{loading ? 'Signing in...' : 'Sign in'} <ArrowUpRight size={17}/></button>
       </form>
@@ -219,7 +218,7 @@ export default function TrxFlow() {
   }, [session?.uid])
   const dataError = Object.entries(dataErrors).map(([source, message]) => `${source}: ${message}`).join(' · ')
 
-  const handleLogin = async ({ email, password, selectedRole }) => {
+  const handleLogin = async ({ email, password }) => {
     setAuthStartupError('')
     if (!firebaseEnabled) {
       throw new Error('Firebase is not configured. Add the project settings to .env and restart the app.')
@@ -251,11 +250,6 @@ export default function TrxFlow() {
     }
 
     const role = profile.role
-    if (role !== selectedRole) {
-      await signOut(auth)
-      throw new Error('Your account does not have access for the selected role.')
-    }
-
     setAuthStartupError('')
     setSession({ role, name: profile.name || credential.user.email || 'User', uid: credential.user.uid })
   }
@@ -291,13 +285,17 @@ export default function TrxFlow() {
   const searchedPayments = data.paymentRecords.filter((record) =>
     `${record.id} ${record.accountName} ${record.referenceNumber} ${record.createdByName} ${record.status}`.toLowerCase().includes(search.toLowerCase()))
   const filteredPayments = searchedPayments.filter((record) => !record.archivedAt)
+  const activeAmendments = data.amendments.filter((amendment) => !amendment.archivedAt)
+  const activeTasks = data.tasks.filter((task) => !task.archivedAt)
+  const activeConversations = data.conversations.filter((conversation) => !conversation.archivedAt)
+  const activeNotifications = data.notifications.filter((notification) => !notification.archivedAt)
   const searchResults = search.trim() ? [
     ...data.accounts.map((item) => ({ type: 'Account', title: item.name, target: 'Accounts', text: `${item.id} ${item.name}` })),
     ...filteredPayments.map((item) => ({ type: 'Payment', title: item.referenceNumber || item.id.slice(0, 8), target: 'Payment Records', text: `${item.referenceNumber} ${item.accountName} ${item.status}` })),
-    ...data.amendments.map((item) => ({ type: 'Amendment', title: item.referenceNumber || item.originalRecordId, target: 'Amendments', text: `${item.referenceNumber} ${item.originalRecordId} ${item.reason} ${item.status}` })),
+    ...activeAmendments.map((item) => ({ type: 'Amendment', title: item.referenceNumber || item.originalRecordId, target: 'Amendments', text: `${item.referenceNumber} ${item.originalRecordId} ${item.reason} ${item.status}` })),
     ...data.users.map((item) => ({ type: 'Employee', title: item.name || item.email, target: 'Employees', text: `${item.name} ${item.email}` })),
-    ...data.tasks.map((item) => ({ type: 'Task', title: item.title, target: 'Tasks', text: `${item.title} ${item.description}` })),
-    ...data.conversations.map((item) => ({ type: 'Message', title: item.lastMessage, target: 'Messages', text: item.lastMessage })),
+    ...activeTasks.map((item) => ({ type: 'Task', title: item.title, target: 'Tasks', text: `${item.title} ${item.description}` })),
+    ...activeConversations.map((item) => ({ type: 'Message', title: item.lastMessage, target: 'Messages', text: item.lastMessage })),
   ].filter((item) => item.text?.toLowerCase().includes(search.trim().toLowerCase())).slice(0, 6) : []
 
   const openCreate = () => setModal(true)
@@ -404,6 +402,34 @@ export default function TrxFlow() {
     setReportPreview({ name, records, generatedAt: new Date() })
   }
 
+  const handleWorkspaceReset = async () => {
+    await runAction(() => resetWorkspaceData(session))
+    try {
+      return await getWorkspaceResetStatus()
+    } catch (error) {
+      setActionError(error.message || 'The reset finished, but its status could not be loaded.')
+      return null
+    }
+  }
+
+  const handleWorkspaceRestore = async () => {
+    await runAction(() => restoreWorkspaceData(session))
+    try {
+      return await getWorkspaceResetStatus()
+    } catch (error) {
+      setActionError(error.message || 'The restore finished, but its status could not be loaded.')
+      return null
+    }
+  }
+
+  const handlePermanentChatDelete = async () => {
+    let counts
+    const succeeded = await runAction(async () => {
+      counts = await permanentlyDeleteAllChats(session)
+    })
+    return succeeded ? counts : null
+  }
+
   const handleReviewPayment = async (record, decision) => {
     if (decision === 'approve') {
       await runAction(() => reviewPayment(record, decision, session))
@@ -468,7 +494,7 @@ export default function TrxFlow() {
     {sidebar && <button className="sidebar-backdrop" aria-label="Close navigation" onClick={() => setSidebar(false)} />}
     <aside className={`sidebar ${sidebar ? 'open' : ''}`}>
       <div className="brand"><div className="brand-mark">T</div><div><strong>{organizationSettings.name || 'TRX FLOW'}</strong><span>Operations</span></div></div>
-      <nav>{nav.map(([label, Icon]) => <button key={label} className={page === label ? 'active' : ''} onClick={() => { setPage(label); setSidebar(false) }}><Icon size={18}/><span>{label}</span>{label === 'Messages' && data.notifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length > 0 && <b>{data.notifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length}</b>}</button>)}</nav>
+      <nav>{nav.map(([label, Icon]) => <button key={label} className={page === label ? 'active' : ''} onClick={() => { setPage(label); setSidebar(false) }}><Icon size={18}/><span>{label}</span>{label === 'Messages' && activeNotifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length > 0 && <b>{activeNotifications.filter((notification) => !notification.read && notification.metadata?.conversationId).length}</b>}</button>)}</nav>
       <div className="sidebar-user"><div className="avatar">OM</div><div><strong>{session.name}</strong><span>{session.role === 'admin' ? 'Administrator' : 'Employee'}</span></div><ChevronDown size={15}/></div>
     </aside>
 
@@ -476,7 +502,7 @@ export default function TrxFlow() {
       <header className="topbar">
         <button className="icon-button menu-button" onClick={() => setSidebar(true)}><Menu size={20}/></button>
         <div className="global-search"><Search size={17}/><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search accounts, records, employees..." aria-label="Search authorized records"/><kbd>⌘ K</kbd>{searchResults.length > 0 && <div className="global-search-results">{searchResults.map((item, index) => <button key={`${item.type}-${index}`} onClick={() => { setPage(item.target); setSearch('') }}><span>{item.type}</span><strong>{item.title || 'Untitled'}</strong></button>)}</div>}</div>
-        <div className="top-actions"><button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme">{theme === 'dark' ? <Sun size={18}/> : <Moon size={18}/>}</button><button className="icon-button notification-button" aria-label={`Notifications${data.notifications.filter((notification) => !notification.read).length ? `, ${data.notifications.filter((notification) => !notification.read).length} unread` : ''}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}><Bell size={18}/>{data.notifications.some((notification) => !notification.read) && <i/>}</button><button className="top-avatar" aria-label="Sign out" onClick={handleLogout}>{session.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</button></div>
+        <div className="top-actions"><button className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme">{theme === 'dark' ? <Sun size={18}/> : <Moon size={18}/>}</button><button className="icon-button notification-button" aria-label={`Notifications${activeNotifications.filter((notification) => !notification.read).length ? `, ${activeNotifications.filter((notification) => !notification.read).length} unread` : ''}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}><Bell size={18}/>{activeNotifications.some((notification) => !notification.read) && <i/>}</button><button className="top-avatar" aria-label="Sign out" onClick={handleLogout}>{session.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</button></div>
       </header>
 
       <main className="content">
@@ -489,10 +515,18 @@ export default function TrxFlow() {
         {page === 'Payment Records' && <Payments data={searchedPayments} users={data.users} role={session.role} currentUid={session.uid} onReview={handleReviewPayment} onAmend={setAmendmentRecord} onCorrect={setCorrectionRecord} onArchive={handleArchivePayment} loading={actionLoading} />}
         {page === 'Amendments' && <Amendments data={data.amendments} users={data.users} role={session.role} onReview={handleReviewAmendment} onArchive={handleArchiveAmendment} loading={actionLoading} />}
         {page === 'Employees' && <Employees data={data.users.filter((person) => `${person.name} ${person.email}`.toLowerCase().includes(search.toLowerCase()))} presence={data.presence} onReset={(email) => runAction(() => resetEmployeePassword(email))} onStatus={handleUserStatus} loading={actionLoading} />}
-        {page === 'Tasks' && <Tasks data={data.tasks.filter((task) => `${task.title} ${task.description}`.toLowerCase().includes(search.toLowerCase()))} employees={data.users} role={session.role} onStatus={(task, status) => runAction(() => updateTaskStatus(task, status, session))} />}
-        {page === 'Messages' && <Messages conversations={data.conversations} users={data.users} presence={data.presence} session={session} selectedId={selectedConversationId} onSelectConversation={setSelectedConversationId} onStart={(form) => runAction(() => handleCreate(form))} onDelete={(conversationId, message) => runAction(() => deleteConversationMessage(conversationId, message, session))} />}
+        {page === 'Tasks' && <Tasks data={activeTasks.filter((task) => `${task.title} ${task.description}`.toLowerCase().includes(search.toLowerCase()))} employees={data.users} role={session.role} onStatus={(task, status) => runAction(() => updateTaskStatus(task, status, session))} />}
+        {page === 'Messages' && <Messages conversations={activeConversations} users={data.users} presence={data.presence} session={session} selectedId={selectedConversationId} onSelectConversation={setSelectedConversationId} onStart={(form) => runAction(() => handleCreate(form))} onDelete={(conversationId, message) => runAction(() => deleteConversationMessage(conversationId, message, session))} />}
         {page === 'Reports' && <Reports preview={reportPreview} onClosePreview={() => setReportPreview(null)} onPrint={(name) => runAction(() => handleReportPreview(name))} onExport={(name) => runAction(() => handleReportExport(name))} />}
-        {page === 'Settings' && <SettingsPage key={`${organizationSettings.name || ''}-${organizationSettings.currency || ''}`} settings={organizationSettings} onSave={(settings) => runAction(() => saveOrganizationSettings(settings, session))} />}
+        {page === 'Settings' && <SettingsPage
+          key={`${organizationSettings.name || ''}-${organizationSettings.currency || ''}`}
+          settings={organizationSettings}
+          loading={actionLoading}
+          onSave={(settings) => runAction(() => saveOrganizationSettings(settings, session))}
+          onReset={handleWorkspaceReset}
+          onRestore={handleWorkspaceRestore}
+          onDeleteChats={handlePermanentChatDelete}
+        />}
         {page === 'System Health' && <Health firebaseEnabled={firebaseEnabled} dataError={dataError} lastSync={lastSync} />}
       </main>
     </div>
@@ -513,7 +547,7 @@ export default function TrxFlow() {
       onSubmit={submitReviewNote}
     />}
     {notificationsOpen && <NotificationCenter
-      notifications={data.notifications}
+      notifications={activeNotifications}
       loading={actionLoading}
       onClose={() => setNotificationsOpen(false)}
       onOpen={(notification) => {
@@ -534,7 +568,9 @@ export default function TrxFlow() {
 }
 
 function Dashboard({ setPage, data }) {
-  const paymentRecords = data.paymentRecords.filter((record) => !record.archivedAt)
+  const paymentRecords = data.paymentRecords
+    .filter((record) => !record.archivedAt)
+    .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))
   const pending = paymentRecords.filter((record) => record.status === 'Pending Review').length
   const approved = paymentRecords.filter((record) => record.status === 'Approved')
   const approvedTotal = approved.reduce((sum, record) => sum + Number(record.amount || 0), 0)
@@ -585,8 +621,10 @@ function Payments({ data, users, role, currentUid, onReview, onAmend, onCorrect,
   const [showArchived, setShowArchived] = useState(false)
   const [page, setPage] = useState(1)
   const pageSize = 10
-  const filtered = data.filter((record) => (showArchived || !record.archivedAt)
-    && (status === 'all' || record.status === status))
+  const filtered = data
+    .filter((record) => (showArchived || !record.archivedAt)
+      && (status === 'all' || record.status === status))
+    .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))
   const visible = filtered.slice((page - 1) * pageSize, page * pageSize)
   return <section className="panel table-panel"><div className="table-toolbar"><div><h3>Payment records</h3><p>{filtered.length} records · filter and review submissions</p></div><div className="toolbar-actions">{role === 'admin' && <label className="archive-toggle"><input type="checkbox" checked={showArchived} onChange={(event) => { setShowArchived(event.target.checked); setPage(1) }}/>Show archived</label>}<select aria-label="Filter payments by status" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}><option value="all">All statuses</option>{['Draft', 'Pending Review', 'Approved', 'Correction Requested', 'Rejected', 'Cancelled'].map((value) => <option key={value}>{value}</option>)}</select></div></div><PaymentTable rows={visible} users={users} role={role} currentUid={currentUid} onReview={onReview} onAmend={onAmend} onCorrect={onCorrect} onArchive={onArchive} loading={loading}/><Pagination page={page} pageSize={pageSize} total={filtered.length} onChange={setPage}/></section>
 }
@@ -695,6 +733,7 @@ function Messages({ conversations, users, presence, session, selectedId, onSelec
   const groupedConversations = useMemo(() => {
     const groups = new Map()
     conversations.forEach((conversation) => {
+      if (conversation.archivedAt) return
       const otherUid = conversation.participants?.find((uid) => uid !== session.uid)
       if (!otherUid) return
       const group = groups.get(otherUid) || {
@@ -835,7 +874,21 @@ function NewConversation({ users, onStart }) {
   const [recipientId, setRecipientId] = useState('')
   const [message, setMessage] = useState('')
   const [open, setOpen] = useState(false)
-  return <div className="new-conversation"><button className="primary" onClick={() => setOpen(!open)}>New message</button>{open && <form onSubmit={(event) => { event.preventDefault(); onStart({ recipientId, message }); setOpen(false) }}><select value={recipientId} onChange={(event) => setRecipientId(event.target.value)} required><option value="">Select employee</option>{users.filter((user) => user.role === 'employee' && user.status !== 'disabled').map((user) => <option key={user.id} value={user.id}>{user.name || user.email}</option>)}</select><textarea value={message} onChange={(event) => setMessage(event.target.value)} required placeholder="Write your message"/><button className="primary" type="submit">Start conversation</button></form>}</div>
+  const [loading, setLoading] = useState(false)
+  const submit = async (event) => {
+    event.preventDefault()
+    setLoading(true)
+    try {
+      if (await onStart({ recipientId, message })) {
+        setMessage('')
+        setRecipientId('')
+        setOpen(false)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }
+  return <div className="new-conversation"><button className="primary" disabled={loading} onClick={() => setOpen(!open)}>New message</button>{open && <form onSubmit={submit}><select value={recipientId} onChange={(event) => setRecipientId(event.target.value)} required disabled={loading}><option value="">Select employee</option>{users.filter((user) => user.role === 'employee' && user.status !== 'disabled').map((user) => <option key={user.id} value={user.id}>{user.name || user.email}</option>)}</select><textarea value={message} onChange={(event) => setMessage(event.target.value)} required placeholder="Write your message" disabled={loading}/><button className="primary" type="submit" disabled={loading}>{loading ? 'Starting…' : 'Start conversation'}</button></form>}</div>
 }
 
 function reportValue(value) {
@@ -859,5 +912,79 @@ function Reports({ preview, onClosePreview, onPrint, onExport }) {
     : []
   return <><div className="report-cards">{reports.map(([key, title, description]) => <article key={key}><FileText/><div><h3>{title}</h3><p>{description}</p></div><div className="inline-actions"><button className="filter-button" onClick={() => onPrint(key)}>Preview / PDF</button><button className="filter-button" onClick={() => onExport(key)}>Export CSV</button></div></article>)}</div><section className="panel"><p>Reports use currently authorized Firestore records, limited to 5,000 rows. CSV exports contain full record fields; print reports are formatted for saving as PDF.</p></section>{preview && <section className="print-preview"><div className="print-actions"><button className="primary" onClick={() => window.print()}>Print / Save as PDF</button><button className="secondary" onClick={onClosePreview}>Close preview</button></div><header><h2>{reports.find(([key]) => key === preview.name)?.[1] || preview.name}</h2><p>{preview.records.length} records · Generated {preview.generatedAt.toLocaleString()}</p></header><div className="table-wrap"><table><thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>{preview.records.map((record, index) => <tr key={record.id || index}>{columns.map((column) => <td key={column}>{reportValue(record[column])}</td>)}</tr>)}</tbody></table></div></section>}</>
 }
-function SettingsPage({ settings, onSave }) { const [name, setName] = useState(settings.name || 'TRX FLOW'); const [currency, setCurrency] = useState(settings.currency || 'USD'); return <section className="settings-grid"><form className="panel" onSubmit={(event) => { event.preventDefault(); onSave({ name, currency }) }}><h3>Organization</h3><label>System name<input value={name} onChange={(event) => setName(event.target.value)} required/></label><label>Default currency<select value={currency} onChange={(event) => setCurrency(event.target.value)}><option value="USD">USD — US Dollar</option><option value="EUR">EUR — Euro</option><option value="GBP">GBP — Pound Sterling</option></select></label><button className="primary">Save changes</button></form><article className="panel"><h3>Free Firebase services</h3><div className="setting-row"><div><strong>Authentication</strong><span>Email/password provider (enable in Firebase Console)</span></div></div><div className="setting-row"><div><strong>Firestore</strong><span>Within Firebase Spark daily quotas</span></div></div><div className="setting-row"><div><strong>Files and server automation</strong><span>Not included on Spark; file uploads and automatic reminders are unavailable.</span></div></div></article></section> }
+function SettingsPage({ settings, loading, onSave, onReset, onRestore, onDeleteChats }) {
+  const [name, setName] = useState(settings.name || 'TRX FLOW')
+  const [currency, setCurrency] = useState(settings.currency || 'USD')
+  const [resetStatus, setResetStatus] = useState(null)
+  const [resetStatusError, setResetStatusError] = useState('')
+  const [chatDeleteStatus, setChatDeleteStatus] = useState('')
+
+  useEffect(() => {
+    getWorkspaceResetStatus()
+      .then(setResetStatus)
+      .catch((error) => setResetStatusError(error.message || 'Could not load reset status.'))
+  }, [])
+
+  const startReset = async () => {
+    if (!window.confirm('Archive all conversations, payment records, amendments, tasks, reports, and chat notifications? You can restore them later.')) return
+    if (window.prompt('Type ARCHIVE to confirm this workspace reset.') !== 'ARCHIVE') return
+    const status = await onReset()
+    if (status) setResetStatus(status)
+  }
+
+  const restoreReset = async () => {
+    if (!window.confirm('Restore the records archived by the most recent workspace reset?')) return
+    const status = await onRestore()
+    if (status) setResetStatus(status)
+  }
+
+  const deleteChats = async () => {
+    if (!window.confirm('Permanently delete every conversation, message, and chat notification? This cannot be undone. Other workspace data will not be changed.')) return
+    if (window.prompt('Type DELETE to permanently remove all chats.') !== 'DELETE') return
+    setChatDeleteStatus('')
+    const counts = await onDeleteChats()
+    if (counts) {
+      setChatDeleteStatus(
+        `Permanently deleted ${counts.deletedConversations} conversations, `
+        + `${counts.deletedMessages} messages, and ${counts.deletedNotifications} chat notifications.`,
+      )
+    }
+  }
+
+  const resetIsPending = resetStatus?.batchId && resetStatus.status !== 'restored'
+  const countsSummary = Object.entries(resetStatus?.counts || {})
+    .map(([collectionName, count]) => `${count} ${collectionName}`)
+    .join(', ')
+
+  return <section className="settings-grid">
+    <form className="panel" onSubmit={(event) => { event.preventDefault(); onSave({ name, currency }) }}>
+      <h3>Organization</h3>
+      <label>System name<input value={name} onChange={(event) => setName(event.target.value)} required/></label>
+      <label>Default currency<select value={currency} onChange={(event) => setCurrency(event.target.value)}><option value="USD">USD — US Dollar</option><option value="EUR">EUR — Euro</option><option value="GBP">GBP — Pound Sterling</option></select></label>
+      <button className="primary" disabled={loading}>Save changes</button>
+    </form>
+    <article className="panel">
+      <h3>Free Firebase services</h3>
+      <div className="setting-row"><div><strong>Authentication</strong><span>Email/password provider (enable in Firebase Console)</span></div></div>
+      <div className="setting-row"><div><strong>Firestore</strong><span>Within Firebase Spark daily quotas</span></div></div>
+      <div className="setting-row"><div><strong>Files and server automation</strong><span>Not included on Spark; file uploads and automatic reminders are unavailable.</span></div></div>
+    </article>
+    <article className="panel workspace-reset">
+      <h3>Reset workspace data</h3>
+      <p>Archives conversations and messages, payment records, amendments, tasks, reports, and chat notifications. Nothing is permanently deleted. Users, accounts, organization settings, and audit logs are kept. Keep this page open until the operation finishes.</p>
+      {resetStatusError && <p className="app-error" role="alert">{resetStatusError}</p>}
+      {resetStatus && <p className="workspace-reset-status">Last reset: {resetStatus.status}{countsSummary ? ` · ${countsSummary}` : ''}</p>}
+      <div className="inline-actions">
+        <button className="reject-button" disabled={loading || resetIsPending} onClick={startReset}>Archive workspace data</button>
+        {resetIsPending && <button className="restore-button" disabled={loading} onClick={restoreReset}>Restore last reset</button>}
+      </div>
+    </article>
+    <article className="panel workspace-reset">
+      <h3>Permanently delete all chats</h3>
+      <p>Deletes all conversations, their messages, and related chat notifications permanently. This cannot be undone. Restore any pending workspace reset first. Payment records, amendments, tasks, reports, users, and settings are not affected.</p>
+      {chatDeleteStatus && <p className="workspace-reset-status" role="status">{chatDeleteStatus}</p>}
+      <button className="reject-button" disabled={loading || resetIsPending} onClick={deleteChats}>Permanently delete all chats</button>
+    </article>
+  </section>
+}
 function Health({ firebaseEnabled, dataError, lastSync }) { const services=[['Firebase Authentication',firebaseEnabled ? 'Configured' : 'Unavailable'],['Firestore Database',dataError ? 'Degraded' : 'Configured'],['Firebase Hosting','Deploy separately'],['Last successful sync',lastSync ? lastSync.toLocaleTimeString() : 'Waiting']]; return <section className="health-grid">{services.map(([name,status])=><article className="panel health-card" key={name}><div className="health-icon"><CheckCircle2 size={20}/></div><div><h3>{name}</h3><p>{status}</p></div></article>)}</section> }

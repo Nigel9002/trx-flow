@@ -34,6 +34,12 @@ beforeEach(async () => {
     await setDoc(doc(database, 'accounts/private'), {
       name: 'Private account', assignedEmployees: ['employee-2'], status: 'Active',
     })
+    await setDoc(doc(database, 'accounts/archived'), {
+      name: 'Archived account', assignedEmployees: ['employee-1'], status: 'Archived',
+    })
+    await setDoc(doc(database, 'accounts/legacy-assigned'), {
+      name: 'Legacy assigned account', assignedEmployees: ['employee-1'],
+    })
     await setDoc(doc(database, 'paymentRecords/pending'), {
       createdBy: 'employee-1', amount: 25, currency: 'USD', accountId: 'assigned', status: 'Pending Review',
     })
@@ -61,7 +67,9 @@ test('employees can read their own profile and assigned accounts only', async ()
   await assertSucceeds(getDoc(doc(database, 'users/employee-1')))
   await assertFails(getDoc(doc(database, 'users/employee-2')))
   await assertSucceeds(getDoc(doc(database, 'accounts/assigned')))
+  await assertSucceeds(getDoc(doc(database, 'accounts/legacy-assigned')))
   await assertFails(getDoc(doc(database, 'accounts/private')))
+  await assertFails(getDoc(doc(database, 'accounts/archived')))
 })
 
 test('employees cannot create users or approve payment records', async () => {
@@ -88,6 +96,12 @@ test('employees can submit a valid payment record but invalid amounts are reject
 
 test('employees can resubmit a requested correction but cannot alter protected fields', async () => {
   const database = environment.authenticatedContext('employee-1').firestore()
+  await assertFails(updateDoc(doc(database, 'paymentRecords/pending'), {
+    amount: 30,
+    status: 'Pending Review',
+    updatedBy: 'employee-1',
+    history: [{ status: 'Pending Review', actorUid: 'employee-1' }],
+  }))
   await assertSucceeds(updateDoc(doc(database, 'paymentRecords/correction'), {
     amount: 30,
     status: 'Pending Review',
@@ -160,6 +174,14 @@ test('admins can reject a payment or request a correction with an appended revie
     updatedAt: serverTimestamp(),
     history: [{ status: 'Correction Requested', actorUid: 'admin-1' }],
   }))
+  await assertFails(updateDoc(doc(database, 'paymentRecords/correction-pending'), {
+    status: 'Approved',
+    reviewedBy: 'admin-1',
+    history: [
+      { status: 'Correction Requested', actorUid: 'admin-1' },
+      { status: 'Approved', actorUid: 'admin-1' },
+    ],
+  }))
 })
 
 test('employees can request amendments only for their own approved records', async () => {
@@ -200,9 +222,19 @@ test('admin can decide amendment requests but cannot change the proposed values'
 
 test('employee collection queries are constrained to their own records', async () => {
   const database = environment.authenticatedContext('employee-1').firestore()
-  const assignedAccounts = query(collection(database, 'accounts'), where('assignedEmployees', 'array-contains', 'employee-1'))
+  const assignedAccounts = query(
+    collection(database, 'accounts'),
+    where('assignedEmployees', 'array-contains', 'employee-1'),
+    where('status', 'in', ['Active', 'Inactive', 'Review']),
+  )
+  const unfilteredAssignedAccounts = query(
+    collection(database, 'accounts'),
+    where('assignedEmployees', 'array-contains', 'employee-1'),
+  )
   const allAccounts = collection(database, 'accounts')
-  await assertSucceeds(getDocs(assignedAccounts))
+  const visibleAccounts = await assertSucceeds(getDocs(assignedAccounts))
+  assert.equal(visibleAccounts.size, 1)
+  await assertFails(getDocs(unfilteredAssignedAccounts))
   await assertFails(getDocs(allAccounts))
 })
 
@@ -363,12 +395,14 @@ test('admins can archive and restore payment records without deleting their hist
   await assertSucceeds(updateDoc(doc(adminDatabase, 'paymentRecords/approved'), {
     archivedAt: serverTimestamp(),
     archivedBy: 'admin-1',
+    resetBatchId: 'reset-batch-1',
     updatedBy: 'admin-1',
     updatedAt: serverTimestamp(),
   }))
   await assertSucceeds(updateDoc(doc(adminDatabase, 'paymentRecords/approved'), {
     archivedAt: null,
     archivedBy: null,
+    resetBatchId: null,
     updatedBy: 'admin-1',
     updatedAt: serverTimestamp(),
   }))
@@ -396,8 +430,164 @@ test('admins can archive amendment records but cannot permanently delete them', 
   await assertSucceeds(updateDoc(doc(adminDatabase, 'amendments/archive-test'), {
     archivedAt: serverTimestamp(),
     archivedBy: 'admin-1',
+    resetBatchId: 'reset-batch-1',
+    updatedBy: 'admin-1',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(updateDoc(doc(adminDatabase, 'amendments/archive-test'), {
+    archivedAt: null,
+    archivedBy: null,
+    resetBatchId: null,
     updatedBy: 'admin-1',
     updatedAt: serverTimestamp(),
   }))
   await assertFails(deleteDoc(doc(adminDatabase, 'amendments/archive-test')))
+})
+
+test('admins can archive chats and chat notifications and restore them', async () => {
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const database = context.firestore()
+    await setDoc(doc(database, 'conversations/reset-test'), {
+      participants: ['admin-1', 'employee-1'],
+      lastMessage: 'Keep this history',
+    })
+    await setDoc(doc(database, 'conversations/reset-test/messages/message-1'), {
+      senderId: 'admin-1',
+      text: 'Keep this message',
+      createdAt: serverTimestamp(),
+    })
+    await setDoc(doc(database, 'notifications/reset-chat-notice'), {
+      userId: 'employee-1',
+      title: 'New internal message',
+      message: 'A colleague sent you a message.',
+      metadata: { conversationId: 'reset-test', messageId: 'message-1' },
+      read: false,
+      createdAt: serverTimestamp(),
+    })
+    await setDoc(doc(database, 'tasks/reset-task'), {
+      title: 'Archived task',
+      assignedTo: 'employee-1',
+      status: 'To Do',
+    })
+    await setDoc(doc(database, 'reports/reset-report'), { name: 'Archived report' })
+    await setDoc(doc(database, 'exportHistory/reset-export'), {
+      reportName: 'paymentRecords',
+      createdBy: 'admin-1',
+    })
+  })
+
+  const adminDatabase = environment.authenticatedContext('admin-1').firestore()
+  await assertSucceeds(updateDoc(doc(adminDatabase, 'conversations/reset-test'), {
+    archivedAt: serverTimestamp(),
+    archivedBy: 'admin-1',
+    resetBatchId: 'reset-batch-1',
+    updatedBy: 'admin-1',
+    updatedAt: serverTimestamp(),
+  }))
+  for (const path of ['tasks/reset-task', 'reports/reset-report', 'exportHistory/reset-export']) {
+    await assertSucceeds(updateDoc(doc(adminDatabase, path), {
+      archivedAt: serverTimestamp(),
+      archivedBy: 'admin-1',
+      resetBatchId: 'reset-batch-1',
+      updatedBy: 'admin-1',
+      updatedAt: serverTimestamp(),
+    }))
+  }
+  await assertSucceeds(updateDoc(doc(adminDatabase, 'notifications/reset-chat-notice'), {
+    archivedAt: serverTimestamp(),
+    archivedBy: 'admin-1',
+    resetBatchId: 'reset-batch-1',
+    updatedBy: 'admin-1',
+    updatedAt: serverTimestamp(),
+  }))
+
+  const employeeDatabase = environment.authenticatedContext('employee-1').firestore()
+  await assertFails(getDoc(doc(employeeDatabase, 'conversations/reset-test/messages/message-1')))
+  await assertFails(updateDoc(doc(employeeDatabase, 'conversations/reset-test'), {
+    archivedAt: serverTimestamp(),
+    archivedBy: 'employee-1',
+    resetBatchId: 'reset-batch-1',
+    updatedBy: 'employee-1',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(doc(employeeDatabase, 'tasks/reset-task'), {
+    archivedAt: serverTimestamp(),
+    archivedBy: 'employee-1',
+    resetBatchId: 'reset-batch-1',
+    updatedBy: 'employee-1',
+    updatedAt: serverTimestamp(),
+  }))
+
+  await assertSucceeds(updateDoc(doc(adminDatabase, 'conversations/reset-test'), {
+    archivedAt: null,
+    archivedBy: null,
+    resetBatchId: null,
+    updatedBy: 'admin-1',
+    updatedAt: serverTimestamp(),
+  }))
+  for (const path of ['tasks/reset-task', 'reports/reset-report', 'exportHistory/reset-export']) {
+    await assertSucceeds(updateDoc(doc(adminDatabase, path), {
+      archivedAt: null,
+      archivedBy: null,
+      resetBatchId: null,
+      updatedBy: 'admin-1',
+      updatedAt: serverTimestamp(),
+    }))
+  }
+  await assertSucceeds(updateDoc(doc(adminDatabase, 'notifications/reset-chat-notice'), {
+    archivedAt: null,
+    archivedBy: null,
+    resetBatchId: null,
+    updatedBy: 'admin-1',
+    updatedAt: serverTimestamp(),
+  }))
+  await assertSucceeds(getDoc(doc(employeeDatabase, 'conversations/reset-test/messages/message-1')))
+})
+
+test('only admins can permanently delete conversations, messages, and chat notifications', async () => {
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const database = context.firestore()
+    await setDoc(doc(database, 'conversations/delete-test'), {
+      participants: ['admin-1', 'employee-1'],
+      archivedAt: serverTimestamp(),
+    })
+    await setDoc(doc(database, 'conversations/delete-test/messages/message-1'), {
+      senderId: 'employee-1',
+      text: 'Archived chat message',
+      createdAt: serverTimestamp(),
+    })
+    await setDoc(doc(database, 'notifications/delete-chat-notice'), {
+      userId: 'employee-1',
+      title: 'New internal message',
+      message: 'A colleague sent you a message.',
+      metadata: { conversationId: 'delete-test', messageId: 'message-1' },
+      read: false,
+      createdAt: serverTimestamp(),
+    })
+    await setDoc(doc(database, 'notifications/unrelated-notice'), {
+      userId: 'employee-1',
+      title: 'Task reminder',
+      message: 'A task is due.',
+      metadata: { taskId: 'task-1' },
+      read: false,
+      createdAt: serverTimestamp(),
+    })
+  })
+
+  const adminDatabase = environment.authenticatedContext('admin-1').firestore()
+  const employeeDatabase = environment.authenticatedContext('employee-1').firestore()
+  const messagePath = 'conversations/delete-test/messages/message-1'
+  const conversationPath = 'conversations/delete-test'
+  const chatNotificationPath = 'notifications/delete-chat-notice'
+  const unrelatedNotificationPath = 'notifications/unrelated-notice'
+
+  await assertFails(deleteDoc(doc(employeeDatabase, messagePath)))
+  await assertFails(deleteDoc(doc(employeeDatabase, conversationPath)))
+  await assertFails(deleteDoc(doc(employeeDatabase, chatNotificationPath)))
+  await assertSucceeds(getDocs(collection(adminDatabase, 'conversations/delete-test/messages')))
+  await assertSucceeds(deleteDoc(doc(adminDatabase, messagePath)))
+  await assertSucceeds(deleteDoc(doc(adminDatabase, chatNotificationPath)))
+  await assertFails(deleteDoc(doc(adminDatabase, unrelatedNotificationPath)))
+  await assertSucceeds(deleteDoc(doc(adminDatabase, conversationPath)))
+  await assertSucceeds(getDoc(doc(adminDatabase, unrelatedNotificationPath)))
 })
